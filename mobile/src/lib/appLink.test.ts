@@ -43,11 +43,20 @@ describe('normalizeLinkCode', () => {
 });
 
 describe('formatLinkCodeInput', () => {
-  it('uppercases, inserts the dash and caps at eight', () => {
+  it('uppercases and inserts the dash after four characters', () => {
     expect(formatLinkCodeInput('ab')).toBe('AB');
     expect(formatLinkCodeInput('abcde')).toBe('ABCD-E');
-    expect(formatLinkCodeInput('abcd-2345-xyz')).toBe('ABCD-2345');
-    expect(formatLinkCodeInput('a b!c')).toBe('ABC');
+    expect(formatLinkCodeInput('abcd-2345')).toBe('ABCD-2345');
+    expect(formatLinkCodeInput('abcd 2345')).toBe('ABCD-2345');
+  });
+  it('never shortens an overlong paste into a different code', () => {
+    const long = formatLinkCodeInput('abcd-2345-xyz');
+    expect(long).toBe('ABCD2345XYZ');
+    expect(normalizeLinkCode(long)).toBeNull();
+    expect(normalizeLinkCode(formatLinkCodeInput('ABCD2345X'))).toBeNull();
+  });
+  it('keeps stray characters visible', () => {
+    expect(formatLinkCodeInput('a b!c')).toBe('AB!C');
   });
 });
 

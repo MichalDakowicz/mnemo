@@ -43,10 +43,13 @@ export function normalizeLinkCode(raw: string | null | undefined): string | null
   return CODE_CHARS.test(c) ? `${c.slice(0, 4)}-${c.slice(4)}` : null;
 }
 
-/** Live formatting while typing: uppercase, drop junk, dash after four characters, at most eight. */
+/**
+ * Live formatting while typing: uppercase, no spaces or dashes, dash after four characters. Anything that
+ * cannot be a code is kept as typed (not shortened into a different code), so it shows as invalid.
+ */
 export function formatLinkCodeInput(raw: string): string {
-  const c = raw.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 8);
-  return c.length > 4 ? `${c.slice(0, 4)}-${c.slice(4)}` : c;
+  const c = raw.toUpperCase().replace(/[\s-]/g, '');
+  return c.length > 4 && c.length <= 8 ? `${c.slice(0, 4)}-${c.slice(4)}` : c;
 }
 
 export type LinkErrorKind = 'invalid_code' | 'code_expired' | 'not_authenticated' | 'rate_limited' | 'network' | 'unknown';
