@@ -910,11 +910,11 @@ end $$;
 --   episode_watch_dates: {"s1e2": [iso, …] | null}
 --   episodes_watched:    {"s1e2": true | null}
 --   watch_dates:         {add: [iso, …], remove: [iso, …]}   (one stamp removed per entry)
+-- Stamps must be ones Mnemo's readers keep (lib/watchDates, lib/episodes).
 -- null removes the key. Returns {ok: true}.
 create or replace function public.movie_patch_json(p_movie_id uuid, p_patch jsonb)
 returns jsonb language plpgsql security definer set search_path = '' as $$
 declare
-  iso_re constant text := '^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d{1,6})?)?(Z|[+-]\d{2}:?\d{2})$';
   cats   constant text[] := array['overall', 'story', 'acting', 'ending', 'enjoyment'];
   v_uid  uuid := auth.uid();
   m      public.movies;
@@ -957,13 +957,13 @@ begin
               where f.key !~ '^s[0-9]{1,3}e[0-9]{1,5}$' or jsonb_typeof(f.value) not in ('null', 'array')
                  or (jsonb_typeof(f.value) = 'array' and exists (
                        select 1 from jsonb_array_elements(f.value) v
-                        where jsonb_typeof(v) <> 'string' or (v #>> '{}') !~ iso_re)))
+                        where jsonb_typeof(v) <> 'string' or private.app_link_try_ts(v #>> '{}') is null)))
      or exists (select 1 from jsonb_each(coalesce(p_patch -> 'episodes_watched', '{}')) f
                  where f.key !~ '^s[0-9]{1,3}e[0-9]{1,5}$' or f.value not in ('true'::jsonb, 'null'::jsonb))
      or exists (select 1 from jsonb_each(coalesce(p_patch -> 'watch_dates', '{}')) f
                  where f.key not in ('add', 'remove') or jsonb_typeof(f.value) <> 'array'
                     or exists (select 1 from jsonb_array_elements(f.value) v
-                                where jsonb_typeof(v) <> 'string' or (v #>> '{}') !~ iso_re)) then
+                                where jsonb_typeof(v) <> 'string' or private.app_link_try_ts(v #>> '{}') is null)) then
     raise exception 'invalid_input';
   end if;
 

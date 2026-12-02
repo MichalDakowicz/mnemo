@@ -974,7 +974,7 @@ begin
   foreach bad in array array[
     '{"notes": {}}', '{"ratings": {"set": {"plot": 3}}}', '{"ratings": {"set": {"overall": 6}}}',
     '{"ratings": {"seasons": {"x": {"overall": 3}}}}', '{"episode_watch_dates": {"e1": ["2026-12-02T10:00:00Z"]}}',
-    '{"episode_watch_dates": {"s1e1": ["now"]}}', '{"episodes_watched": {"s1e1": false}}', '{"watch_dates": {"add": ["2026-12-02"]}}',
+    '{"episode_watch_dates": {"s1e1": ["now"]}}', '{"episodes_watched": {"s1e1": false}}', '{"watch_dates": {"add": ["2026-13-45T10:00:00Z"]}}', '{"watch_dates": {"remove": [1700000000000]}}',
     '[]']
   loop
     begin perform public.movie_patch_json(ida, bad::jsonb); raise exception 'no error: %', bad;
