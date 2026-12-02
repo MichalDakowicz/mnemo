@@ -6,8 +6,11 @@ react-router, TanStack Query, Zustand, Supabase, plain CSS (tokens in `src/style
 separate React Native app. The Electron desktop app and its GitHub release were removed. The old Expo scaffold is kept at git tag `expo-scaffold`. Source in
 `src/`, screens in `src/pages/`, hosting is Firebase project `log-mnemo`.
 
-It reads and writes **Radar's live Supabase project unchanged** (no schema changes, ever, from here)
-so Radar and Mnemo both keep working on the same data.
+Mnemo **owns its own Supabase project** (`mnemo-api.dakowicz.xyz`; data copied from Radar's, see
+`../DETACH-PLAN.md`). Schema changes go in `supabase/migrations/` as new files: additive and
+idempotent (`if not exists`, `create or replace`, never drop, rename or narrow), applied by hand
+in the SQL Editor, and the matching client code ships only after the migration is live. Radar's
+old project is a different database and is never touched from here.
 
 The cross-cutting brief is `../CLAUDE.md` (what Matro's design is, what must not break in the
 shared Supabase project) and `../DETACH-PLAN.md`. Read them before auth, `supabase/`,
