@@ -27,7 +27,7 @@ function Asking({ preview }: { preview: LinkPreview }) {
 
 /** Approve a Matro link in two explicit steps: check the code (shows who asks for what), then approve. */
 export function LinkApprove({ initialCode }: { initialCode: string | null }) {
-  const { input, setInput, code, state, check, approve } = useLinkApprove(initialCode);
+  const { input, setInput, code, state, canApprove, check, approve } = useLinkApprove(initialCode);
 
   if (state.phase === 'done') {
     const { approved } = state;
@@ -58,6 +58,7 @@ export function LinkApprove({ initialCode }: { initialCode: string | null }) {
         autoComplete="off"
         autoCapitalize="characters"
         spellCheck={false}
+        disabled={state.phase === 'approving'}
         aria-invalid={input.length > 0 && !code}
       />
       {!input && state.phase === 'idle' ? <p className="link-note">Matro shows this code in its account settings. Type it here.</p> : null}
@@ -65,7 +66,7 @@ export function LinkApprove({ initialCode }: { initialCode: string | null }) {
       {state.phase === 'error' ? <p className="link-error" role="alert">{LINK_ERROR_COPY[state.kind]}</p> : null}
       <div className="link-actions">
         {previewing ? (
-          <button type="button" className="pill primary" disabled={state.phase === 'approving'} onClick={approve}>
+          <button type="button" className="pill primary" disabled={!canApprove} onClick={approve}>
             {state.phase === 'approving' ? 'Approving…' : 'Approve link'}
           </button>
         ) : (

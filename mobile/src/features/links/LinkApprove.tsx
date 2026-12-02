@@ -39,7 +39,7 @@ function Fact({ label, children }: { label: string; children: React.ReactNode })
 /** Approve a Matro link in two explicit steps: check the code (shows who asks for what), then approve. */
 export function LinkApprove({ initialCode }: { initialCode: string | null }) {
   const router = useRouter();
-  const { input, setInput, code, state, check, approve } = useLinkApprove(initialCode);
+  const { input, setInput, code, state, canApprove, check, approve } = useLinkApprove(initialCode);
 
   if (state.phase === 'done') {
     const { approved } = state;
@@ -71,7 +71,7 @@ export function LinkApprove({ initialCode }: { initialCode: string | null }) {
         autoCorrect={false}
         autoComplete="off"
         spellCheck={false}
-        maxLength={9}
+        editable={state.phase !== 'approving'}
         returnKeyType="search"
         onSubmitEditing={check} // Done only checks the code; approving is the button below
         selectionColor={colors.primary}
@@ -85,7 +85,7 @@ export function LinkApprove({ initialCode }: { initialCode: string | null }) {
       ) : null}
       <View style={styles.actions}>
         {previewing ? (
-          <Pill variant="primary" label={state.phase === 'approving' ? 'Approving…' : 'Approve link'} disabled={state.phase === 'approving'} onPress={approve} />
+          <Pill variant="primary" label={state.phase === 'approving' ? 'Approving…' : 'Approve link'} disabled={!canApprove} onPress={approve} />
         ) : (
           <Pill variant="primary" label={checking ? 'Checking…' : 'Check code'} disabled={!code || checking} onPress={check} />
         )}

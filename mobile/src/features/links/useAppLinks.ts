@@ -36,9 +36,11 @@ export function useAppLinks() {
       const { error } = await supabase.from('app_links').update({ revoked_at: new Date().toISOString() }).eq('id', id);
       if (error) throw error;
     },
-    onSuccess: (_data, id) => {
-      // Gone from the list (and the title pages) now, not after the next fetch.
+    onSuccess: async (_data, id) => {
+      // A list fetch that started before the revoke would put the row back when it lands: cancel it first.
+      await queryClient.cancelQueries({ queryKey: ['app-links'] });
       queryClient.setQueryData<AppLink[]>(queryKey, (old) => old?.filter((l) => l.id !== id));
+      void queryClient.invalidateQueries({ queryKey: ['app-links'] });
       void queryClient.invalidateQueries({ queryKey: ['app-link-library'] });
     },
   });
