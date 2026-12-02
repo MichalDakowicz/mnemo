@@ -36,7 +36,7 @@ async function openInMatro(appUrl: string, webUrl: string) {
   try {
     await Linking.openURL(appUrl);
   } catch {
-    void Linking.openURL(webUrl);
+    await Linking.openURL(webUrl).catch(() => {});
   }
 }
 
