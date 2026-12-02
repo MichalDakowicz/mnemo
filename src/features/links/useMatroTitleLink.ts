@@ -9,18 +9,20 @@ import { useAppLinks } from './useAppLinks';
 
 /**
  * Where "Watch in Matro" goes for this title, or null (no live Matro link holds it, or the link tables
- * are not there yet). RLS limits app_link_library to the user's own non-revoked links.
+ * are not there yet). Asks only about the user's live Matro links, by link_id (the table's leading key).
  */
 export function useMatroTitleLink(type: MediaType, tmdbId: number) {
   const { user } = useAuth();
   const { links } = useAppLinks();
+  const linkIds = links.filter((l) => l.app === 'matro').map((l) => l.id);
   const held = useQuery({
-    queryKey: ['app-link-library', user?.id, type, tmdbId],
-    enabled: !!user && links.some((l) => l.app === 'matro'),
+    queryKey: ['app-link-library', user?.id, type, tmdbId, linkIds.join(',')],
+    enabled: !!user && linkIds.length > 0,
     queryFn: async (): Promise<LinkLibraryEntry[]> => {
       const { data, error } = await supabase
         .from('app_link_library')
         .select('link_id, tmdb_id, type')
+        .in('link_id', linkIds)
         .eq('tmdb_id', tmdbId)
         .eq('type', type);
       if (error) throw error;
