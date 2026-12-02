@@ -240,6 +240,26 @@ export function buildMoviePayload(form: EditForm, current: Movie): EditSaveResul
   return { remove: false, updates };
 }
 
+/**
+ * The save payload cut down to the fields this edit actually changed: what `form` would
+ * write, less what `base` (the form as it was loaded, or as last saved) would have written.
+ * The row can move under an open page - a watch or rating synced in from Matro - and a
+ * notes edit must not write the page's stale watch fields back over it.
+ */
+export function changedPayload(base: EditForm, form: EditForm, current: Movie): EditSaveResult {
+  const next = buildMoviePayload(form, current);
+  if (next.remove) return next;
+  const before = buildMoviePayload(base, current);
+  const prior: Partial<Movie> = before.remove ? {} : before.updates;
+  const updates: Partial<Movie> = {};
+  for (const key of Object.keys(next.updates) as (keyof Movie)[]) {
+    if (JSON.stringify(next.updates[key]) !== JSON.stringify(prior[key])) {
+      (updates as Record<string, unknown>)[key] = next.updates[key];
+    }
+  }
+  return { remove: false, updates };
+}
+
 export function recalcOverall(ratings: CategoryRatings): number | null {
   const values = Object.values(ratings).filter((v) => v > 0);
   if (values.length === 0) return null;

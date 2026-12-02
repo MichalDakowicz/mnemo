@@ -1,6 +1,7 @@
 import {
   absorbUndatedWatches,
   buildMoviePayload,
+  changedPayload,
   fromMovie,
   recalcOverall,
   recalcSeasonsAverage,
@@ -436,6 +437,46 @@ describe('fromMovie / buildMoviePayload round trip', () => {
     const movie: Movie = { ...BASE_MOVIE, type: 'tv', ratings: { seasons: { '1': 3.5 } as never } };
     const form = fromMovie(movie);
     expect(form.seasonRatings[1]).toEqual({ overall: 3.5, story: 0, acting: 0, ending: 0, enjoyment: 0 });
+  });
+});
+
+describe('changedPayload', () => {
+  it('sends nothing when nothing changed', () => {
+    const base = fromMovie(BASE_MOVIE);
+    expect(changedPayload(base, { ...base }, BASE_MOVIE)).toEqual({ remove: false, updates: {} });
+  });
+
+  it('sends only the edited field, so a watch synced in meanwhile survives', () => {
+    const base = fromMovie(BASE_MOVIE);
+    // Matro logged a watch while the page was open; the form still holds the old state.
+    const synced: Movie = { ...BASE_MOVIE, watched: true, inWatchlist: false, timesWatched: 1, watchDates: [ISO], completedAt: ISO };
+    const result = changedPayload(base, { ...base, notes: 'great' }, synced);
+    expect(result).toEqual({ remove: false, updates: { notes: 'great' } });
+  });
+
+  it('sends the watch fields when the edit touched them', () => {
+    const base = fromMovie(BASE_MOVIE);
+    const form: EditForm = { ...base, status: { ...base.status, inWatchlist: false, watched: true, timesWatched: 1 } };
+    const result = changedPayload(base, form, BASE_MOVIE);
+    if (result.remove) throw new Error('unexpected removal');
+    expect(result.updates).toMatchObject({ watched: true, inWatchlist: false, timesWatched: 1, status: 'Completed' });
+    expect(result.updates.notes).toBeUndefined();
+    expect(result.updates.ratings).toBeUndefined();
+  });
+
+  it('sends the episode log and its mirror for an episode tick, not the ratings', () => {
+    const show: Movie = { ...BASE_MOVIE, type: 'tv', numberOfEpisodes: 10, ratings: { overall: 4, seasons: { 1: { overall: 4 } } } };
+    const base = fromMovie(show);
+    const form: EditForm = { ...base, episodeWatchDates: { s1e1: [ISO] }, episodesWatched: { s1e1: true } };
+    const result = changedPayload(base, form, show);
+    if (result.remove) throw new Error('unexpected removal');
+    expect(Object.keys(result.updates).sort()).toEqual(['episodeWatchDates', 'episodesWatched']);
+  });
+
+  it('still reports a removal', () => {
+    const base = fromMovie(BASE_MOVIE);
+    const form: EditForm = { ...base, status: { ...base.status, inWatchlist: false } };
+    expect(changedPayload(base, form, BASE_MOVIE)).toEqual({ remove: true });
   });
 });
 

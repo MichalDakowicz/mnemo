@@ -3,7 +3,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { useMovies } from '@/hooks/useMovies';
 import {
   absorbUndatedWatches,
-  buildMoviePayload,
+  changedPayload,
   fromMovie,
   recalcOverall,
   recalcSeasonsAverage,
@@ -30,12 +30,14 @@ const EMPTY_SEASON: SeasonRating = { overall: 0, story: 0, acting: 0, ending: 0,
 
 /**
  * The edit form of Radar's detail screen (useEditMovieForm), minus the save button:
- * every change updates the form at once and is written, debounced, with the same
- * payload Radar's Save writes (lib/editForm.buildMoviePayload).
+ * every change updates the form at once and is written, debounced: the fields of Radar's
+ * Save payload (lib/editForm.buildMoviePayload) that this edit changed, nothing else.
  */
 export function useTitleForm(movie: Movie | null) {
   const { updateMovie, removeMovie } = useMovies();
   const [form, setForm] = useState<EditForm | null>(null);
+  // The form as loaded or last saved: a save sends only what differs from it (changedPayload).
+  const [base, setBase] = useState<EditForm | null>(null);
   const [initFor, setInitFor] = useState<string | null>(null);
   const [revision, setRevision] = useState(0);
   const [saveState, setSaveState] = useState<SaveState>('idle');
@@ -44,18 +46,23 @@ export function useTitleForm(movie: Movie | null) {
   // clobber what is being typed.
   if (movie && initFor !== movie.id) {
     setInitFor(movie.id);
-    setForm(fromMovie(movie));
+    const loaded = fromMovie(movie);
+    setForm(loaded);
+    setBase(loaded);
   } else if (!movie && initFor) {
     setInitFor(null);
     setForm(null);
+    setBase(null);
   }
 
   const formRef = useRef(form);
+  const baseRef = useRef(base);
   const movieRef = useRef(movie);
   const updateRef = useRef(updateMovie);
   const pending = useRef(false);
   useEffect(() => {
     formRef.current = form;
+    baseRef.current = base;
     movieRef.current = movie;
     updateRef.current = updateMovie;
   });
@@ -65,19 +72,26 @@ export function useTitleForm(movie: Movie | null) {
     const m = movieRef.current;
     if (!f || !m || !pending.current) return;
     pending.current = false;
-    const result = buildMoviePayload(f, m);
+    const result = changedPayload(baseRef.current ?? f, f, m);
     // Radar's Save deletes a film left with no status; a click-to-save page must never do that.
     if (result.remove) return;
     const u = result.updates;
+    if (Object.keys(u).length === 0) {
+      setSaveState('saved');
+      return;
+    }
     // Only moves that mean something to friends go to the activity feed, as one entry each.
+    const moved = (key: 'watched' | 'inProgress' | 'inWatchlist') => key in u && u[key] !== m[key];
     const meaningful =
-      u.watched !== m.watched ||
-      u.inProgress !== m.inProgress ||
-      u.inWatchlist !== m.inWatchlist ||
-      (u.ratings?.overall ?? 0) !== (m.ratings.overall ?? 0);
+      moved('watched') ||
+      moved('inProgress') ||
+      moved('inWatchlist') ||
+      ('ratings' in u && (u.ratings?.overall ?? 0) !== (m.ratings.overall ?? 0));
     setSaveState('saving');
     try {
       await updateRef.current(m.id, u, { silent: !meaningful });
+      baseRef.current = f;
+      setBase(f);
       setSaveState('saved');
     } catch {
       pending.current = true;
