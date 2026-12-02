@@ -3,6 +3,8 @@ import * as WebBrowser from 'expo-web-browser';
 
 import { supabase } from '@/lib/supabase';
 
+import { forgetLinkCode, rememberLinkCode } from './linkReturn';
+
 WebBrowser.maybeCompleteAuthSession();
 
 /**
@@ -10,6 +12,7 @@ WebBrowser.maybeCompleteAuthSession();
  * `mnemo://auth-callback` (add it to Supabase's redirect allowlist) with a PKCE code.
  */
 export async function signInWithGoogle() {
+  await rememberLinkCode();
   const redirectTo = Linking.createURL('auth-callback');
   const { data, error } = await supabase.auth.signInWithOAuth({
     provider: 'google',
@@ -25,6 +28,7 @@ export async function signInWithGoogle() {
 }
 
 export async function signInWithEmail(email: string, password: string) {
+  await forgetLinkCode(); // email sign-in stays on the same screen; nothing to carry over
   const { error } = await supabase.auth.signInWithPassword({ email, password });
   if (error) throw error;
 }
