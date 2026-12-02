@@ -10,6 +10,7 @@ import {
   matroAppUrl,
   matroWebUrl,
   normalizeLinkCode,
+  oauthAttemptFromLocation,
   parseServerUrl,
   pickMatroLink,
   scopeWords,
@@ -108,11 +109,31 @@ describe('link return', () => {
   it('round-trips a fresh code', () => {
     expect(decodeLinkReturn(encodeLinkReturn('ABCD-2345', now), now + 60_000)).toBe('ABCD-2345');
   });
+  it('requires a matching attempt nonce when bound', () => {
+    const bound = encodeLinkReturn('ABCD-2345', now, 'nonce-1');
+    expect(decodeLinkReturn(bound, now + 60_000, 'nonce-1')).toBe('ABCD-2345');
+    expect(decodeLinkReturn(bound, now + 60_000, 'nonce-2')).toBeNull();
+    expect(decodeLinkReturn(bound, now + 60_000, null)).toBeNull();
+    expect(decodeLinkReturn(bound, now + 60_000)).toBeNull();
+    expect(decodeLinkReturn(encodeLinkReturn('ABCD-2345', now), now + 60_000, 'nonce-1')).toBeNull();
+  });
   it('drops stale, malformed or invalid values', () => {
     expect(decodeLinkReturn(encodeLinkReturn('ABCD-2345', now), now + 16 * 60_000)).toBeNull();
     expect(decodeLinkReturn(encodeLinkReturn('nope', now), now)).toBeNull();
     expect(decodeLinkReturn('/link?code=ABCD-2345', now)).toBeNull();
     expect(decodeLinkReturn(null, now)).toBeNull();
+  });
+});
+
+describe('oauthAttemptFromLocation', () => {
+  it('reads the attempt nonce only on / when an OAuth code is present', () => {
+    expect(oauthAttemptFromLocation('/', '?link_attempt=abc&code=pkce-1')).toBe('abc');
+    expect(oauthAttemptFromLocation('/', '?code=pkce-1&link_attempt=abc')).toBe('abc');
+    expect(oauthAttemptFromLocation('/', '?link_attempt=abc')).toBeNull();
+    expect(oauthAttemptFromLocation('/', '?code=pkce-1')).toBeNull();
+    expect(oauthAttemptFromLocation('/', '?error=access_denied&link_attempt=abc')).toBeNull();
+    expect(oauthAttemptFromLocation('/link', '?link_attempt=abc&code=pkce-1')).toBeNull();
+    expect(oauthAttemptFromLocation('/', '')).toBeNull();
   });
 });
 

@@ -161,17 +161,34 @@ export function scopeWords(scopes: string[]): string[] {
 // A code survives a Google sign-in (the page or app is left and re-entered) for this attempt only.
 const RETURN_TTL_MS = 15 * 60 * 1000;
 
-export function encodeLinkReturn(code: string, now: number): string {
-  return JSON.stringify({ code, at: now });
+export const LINK_ATTEMPT_PARAM = 'link_attempt';
+
+export function encodeLinkReturn(code: string, now: number, attempt?: string): string {
+  return JSON.stringify(attempt ? { code, at: now, attempt } : { code, at: now });
 }
 
-/** The remembered code, if it is well formed and fresh; null otherwise. */
-export function decodeLinkReturn(raw: string | null | undefined, now: number): string | null {
+/** The remembered code, if it is well formed, fresh, and matches the attempt (when bound); null otherwise. */
+export function decodeLinkReturn(raw: string | null | undefined, now: number, attempt?: string | null): string | null {
   try {
-    const v = JSON.parse(raw ?? '') as { code?: unknown; at?: unknown };
+    const v = JSON.parse(raw ?? '') as { code?: unknown; at?: unknown; attempt?: unknown };
     if (typeof v.code !== 'string' || typeof v.at !== 'number' || now - v.at > RETURN_TTL_MS || v.at > now + 1000) return null;
+    if (v.attempt !== undefined || attempt !== undefined) {
+      if (typeof v.attempt !== 'string' || !v.attempt || v.attempt !== attempt) return null;
+    }
     return normalizeLinkCode(v.code);
   } catch {
     return null;
   }
+}
+
+/**
+ * On web, Google OAuth returns to `/?link_attempt=<nonce>&code=<pkce>`. Returns the nonce only when both
+ * the attempt nonce and the OAuth `code` param are present on `/`.
+ */
+export function oauthAttemptFromLocation(pathname: string, search: string): string | null {
+  if (pathname !== '/') return null;
+  const params = new URLSearchParams(search);
+  const code = params.get('code')?.trim();
+  const attempt = params.get(LINK_ATTEMPT_PARAM)?.trim();
+  return code && attempt ? attempt : null;
 }
