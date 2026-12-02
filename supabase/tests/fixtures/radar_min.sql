@@ -29,6 +29,7 @@ create table if not exists public.movies (
   times_watched integer not null default 0,
   status text,
   completed_at timestamptz,
+  number_of_episodes integer,
   notes text,
   ratings jsonb not null default '{}',
   episodes_watched jsonb not null default '{}',

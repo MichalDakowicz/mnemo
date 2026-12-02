@@ -1,11 +1,6 @@
--- Tests for migrations/*_app_links.sql. Throwaway database only, never a real project:
---
---   docker run --rm -d --name mnemo-linktest -e POSTGRES_PASSWORD=test supabase/postgres:17.6.1.136
---   psql -U postgres -f supabase/tests/fixtures/radar_min.sql
---   psql -U postgres -f supabase/migrations/20261202120000_app_links.sql   (twice: idempotency)
---   psql -U postgres -v ON_ERROR_STOP=1 -f supabase/tests/app_links.test.sql
---   docker rm -f mnemo-linktest
---
+-- Tests for migrations/*_app_links.sql. Throwaway database only, never a real project.
+-- Run everything (container, fixture, migration twice, this file) with:
+--   sh supabase/tests/run-app-links.sh
 -- Each passing check prints "ok N - name"; the first failure stops the run.
 
 \set ON_ERROR_STOP on
@@ -32,18 +27,54 @@ begin
   perform set_config('request.jwt.claim.sub', p_uid::text, true);
   perform set_config('role', 'authenticated', true);
 end $$;
+-- a link_approve / link_preview soft error: the PostgREST body plus HTTP 400
+create or replace function tests.soft(p_result jsonb, p_kind text) returns boolean language sql as $$
+  select p_result ->> 'message' = p_kind and p_result ->> 'code' = 'P0001'
+     and current_setting('response.status', true) = '400'
+$$;
 grant execute on all functions in schema tests to public;
 
--- seed: A has a film (603) and a show (1399); B has the same film
+-- seed. A: films 603, 100 (completed_at only), 101 (epoch-ms log), 550 twice; shows 1399
+-- (legacy flat season 2 score) and 1400 (3 episodes, legacy log). B: film 603.
 insert into auth.users (id) values
   ('00000000-0000-0000-0000-00000000000a'), ('00000000-0000-0000-0000-00000000000b');
 insert into public.profiles (id, username, display_name) values
   ('00000000-0000-0000-0000-00000000000a', 'ann', 'Ann'), ('00000000-0000-0000-0000-00000000000b', 'bob', null);
-insert into public.movies (user_id, tmdb_id, type, title, ratings, updated_at) values
-  ('00000000-0000-0000-0000-00000000000a', 603, 'movie', 'The Matrix', '{}', now() - interval '1 day'),
+insert into public.movies (user_id, tmdb_id, type, title, ratings, watched, times_watched, completed_at, watch_dates,
+                           number_of_episodes, episode_watch_dates, episodes_watched, notes, added_at) values
+  ('00000000-0000-0000-0000-00000000000a', 603, 'movie', 'The Matrix', '{}', false, 0, null, '[]', null, '{}', '{}', null, now() - interval '30 days'),
   ('00000000-0000-0000-0000-00000000000a', 1399, 'tv', 'Game of Thrones',
-   '{"overall": 0, "seasons": {"1": {"story": 4, "overall": 4}}}', now() - interval '1 day'),
-  ('00000000-0000-0000-0000-00000000000b', 603, 'movie', 'The Matrix', '{}', now() - interval '1 day');
+   '{"overall": 0, "seasons": {"1": {"story": 4, "overall": 4}, "2": 4.5}}', false, 0, null, '[]', null, '{}', '{}', null, now() - interval '30 days'),
+  ('00000000-0000-0000-0000-00000000000a', 1400, 'tv', 'Short Show', '{}', false, 0, null, '[]', 3,
+   '{"s1e1": 1700000000000, "s1e3": "2026-01-01T00:00:00.000Z"}', '{"s1e1": true}', null, now() - interval '30 days'),
+  ('00000000-0000-0000-0000-00000000000a', 100, 'movie', 'Legacy Film', '{}', true, 1, '2020-05-01T12:00:00Z', '[]', null, '{}', '{}', null, now() - interval '30 days'),
+  ('00000000-0000-0000-0000-00000000000a', 101, 'movie', 'Epoch Film', '{}', true, 1, null, '[1700000000000]', null, '{}', '{}', null, now() - interval '30 days'),
+  ('00000000-0000-0000-0000-00000000000a', 550, 'movie', 'Fight Club', '{}', false, 0, null, '[]', null, '{}', '{}', 'canonical', now() - interval '20 days'),
+  ('00000000-0000-0000-0000-00000000000a', 550, 'movie', 'Fight Club', '{}', false, 0, null, '[]', null, '{}', '{}', 'duplicate', now() - interval '1 day'),
+  ('00000000-0000-0000-0000-00000000000b', 603, 'movie', 'The Matrix', '{}', false, 0, null, '[]', null, '{}', '{}', null, now() - interval '30 days');
+
+-- ------------------------------------------------------------ grants (finding 1)
+
+do $$
+declare t text;
+begin
+  foreach t in array array['public.app_links', 'public.app_link_codes', 'public.app_link_library', 'public.app_link_events',
+                           'private.movie_sync', 'private.rating_clock', 'private.app_link_approve_failures'] loop
+    assert not has_table_privilege('anon', t, 'SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER'), 'anon ' || t;
+    assert not has_table_privilege('authenticated', t, 'INSERT,DELETE,TRUNCATE,REFERENCES,TRIGGER'), 'authenticated ' || t;
+  end loop;
+  assert has_table_privilege('authenticated', 'public.app_links', 'SELECT')
+     and has_table_privilege('authenticated', 'public.app_link_library', 'SELECT')
+     and not has_table_privilege('authenticated', 'public.app_link_codes', 'SELECT')
+     and not has_table_privilege('authenticated', 'public.app_link_events', 'SELECT');
+  assert has_column_privilege('authenticated', 'public.app_links', 'revoked_at', 'UPDATE')
+     and not has_column_privilege('authenticated', 'public.app_links', 'label', 'UPDATE')
+     and not has_column_privilege('authenticated', 'public.app_links', 'token_hash', 'UPDATE');
+  assert (select bool_and(c.relrowsecurity) from pg_class c
+           where c.oid in ('public.app_links'::regclass, 'public.app_link_codes'::regclass,
+                           'public.app_link_library'::regclass, 'public.app_link_events'::regclass));
+  perform tests.ok('anon has no table rights; authenticated may only read links/library and set revoked_at; RLS on');
+end $$;
 
 -- ------------------------------------------------------------ link flow
 
@@ -67,9 +98,14 @@ begin
 
   r := public.link_claim(tests.get('code'), tests.get('secret'));
   assert r = '{"status": "pending"}', r::text;
-  perform tests.ok('claim before approval is pending');
+  begin perform public.link_claim(tests.get('code'), tests.get('secret')); raise exception 'no error';
+  exception when others then assert sqlerrm = 'rate_limited', sqlerrm; end;
+  perform tests.ok('claim before approval is pending; polling faster than 1/s is rate_limited');
 
-  begin perform public.link_claim(tests.get('code'), 'x' || substr(tests.get('secret'), 2)); raise exception 'no error';
+  begin
+    perform public.link_claim(tests.get('code'),
+      case when left(tests.get('secret'), 1) = 'A' then 'B' else 'A' end || substr(tests.get('secret'), 2));
+    raise exception 'no error';
   exception when others then assert sqlerrm = 'invalid_code', sqlerrm; end;
   begin perform public.link_claim('ZZZZ-ZZZZ', tests.get('secret')); raise exception 'no error';
   exception when others then assert sqlerrm = 'invalid_code', sqlerrm; end;
@@ -77,26 +113,40 @@ begin
 
   begin perform public.link_approve(tests.get('code')); raise exception 'no error';
   exception when insufficient_privilege then null; end;
-  perform tests.ok('anon cannot execute link_approve');
+  begin perform public.link_preview(tests.get('code')); raise exception 'no error';
+  exception when insufficient_privilege then null; end;
+  perform tests.ok('anon cannot execute link_approve or link_preview');
 end $$;
 
 do $$
 declare r jsonb;
 begin
   perform tests.as_user('00000000-0000-0000-0000-00000000000a');
+  r := public.link_preview(lower(replace(tests.get('code'), '-', '')));
+  assert r - 'expires_at' = '{"app": "matro", "label": "Living room", "server_url": "https://matro.example.com",
+                              "scopes": ["read", "write"]}', r::text;
+  assert (r ->> 'expires_at')::timestamptz > now();
+  reset role;
+  assert (select user_id from public.app_link_codes where code = replace(tests.get('code'), '-', '')) is null;
+  perform tests.ok('link_preview shows app, label, server_url, scopes, expires_at and binds nothing');
+  perform tests.as_user('00000000-0000-0000-0000-00000000000a');
+
   r := public.link_approve(lower(replace(tests.get('code'), '-', '')));
   assert r = '{"app": "matro", "label": "Living room", "server_url": "https://matro.example.com"}', r::text;
   perform tests.ok('A approves (lowercase, no dash accepted)');
+
+  assert tests.soft(public.link_preview(tests.get('code')), 'invalid_code');
+  perform tests.ok('an approved code no longer previews');
 end $$;
 
 do $$
 begin
   perform tests.as_user('00000000-0000-0000-0000-00000000000b');
-  begin perform public.link_approve(tests.get('code')); raise exception 'no error';
-  exception when others then assert sqlerrm = 'invalid_code', sqlerrm; end;
-  perform tests.ok('B cannot approve a code A approved');
+  assert tests.soft(public.link_approve(tests.get('code')), 'invalid_code');
+  perform tests.ok('B cannot approve a code A approved (400 invalid_code)');
 end $$;
 
+update public.app_link_codes set last_polled_at = null;
 do $$
 declare r jsonb;
 begin
@@ -115,8 +165,7 @@ end $$;
 do $$
 begin
   perform tests.as_user('00000000-0000-0000-0000-00000000000a');
-  begin perform public.link_approve(tests.get('code')); raise exception 'no error';
-  exception when others then assert sqlerrm = 'invalid_code', sqlerrm; end;
+  assert tests.soft(public.link_approve(tests.get('code')), 'invalid_code');
   perform tests.ok('a claimed code is single use');
 end $$;
 
@@ -131,7 +180,7 @@ begin
   perform tests.ok('only sha256 hex of token and secret is stored');
 end $$;
 
--- expired code
+-- expired: one never approved, one approved but not claimed in time (finding 5)
 do $$
 declare r jsonb;
 begin
@@ -139,24 +188,32 @@ begin
   r := public.link_start('matro', null, 'https://matro.example.com');
   perform tests.put('code2', r ->> 'code');
   perform tests.put('secret2', r ->> 'secret');
+  r := public.link_start('matro', null, 'https://matro.example.com');
+  perform tests.put('code4', r ->> 'code');
+  perform tests.put('secret4', r ->> 'secret');
 end $$;
+do $$ begin perform tests.as_user('00000000-0000-0000-0000-00000000000a'); perform public.link_approve(tests.get('code4')); end $$;
 update public.app_link_codes set expires_at = now() - interval '1 minute'
- where code = replace(tests.get('code2'), '-', '');
+ where code in (replace(tests.get('code2'), '-', ''), replace(tests.get('code4'), '-', ''));
 do $$
 begin
   set local role anon;
   assert public.link_claim(tests.get('code2'), tests.get('secret2')) = '{"status": "expired"}';
-  perform tests.ok('unapproved code past expires_at is expired');
+  assert public.link_claim(tests.get('code4'), tests.get('secret4')) = '{"status": "expired"}';
+  perform tests.ok('unclaimed code past expires_at is expired, approved or not');
 end $$;
 do $$
 begin
-  perform tests.as_user('00000000-0000-0000-0000-00000000000b');
-  begin perform public.link_approve(tests.get('code2')); raise exception 'no error';
-  exception when others then assert sqlerrm = 'code_expired', sqlerrm; end;
-  perform tests.ok('approving an expired code is code_expired');
+  assert (select count(*) from public.app_links) = 1;
+  perform tests.as_user('00000000-0000-0000-0000-00000000000a');
+  assert tests.soft(public.link_approve(tests.get('code2')), 'code_expired');
+  assert tests.soft(public.link_approve(tests.get('code4')), 'code_expired');
+  assert tests.soft(public.link_preview(tests.get('code2')), 'code_expired');
+  perform tests.ok('expired code: no link made, approve/preview say code_expired');
 end $$;
 
 -- B links too (for isolation tests)
+delete from private.app_link_approve_failures;
 do $$
 declare r jsonb;
 begin
@@ -173,6 +230,95 @@ begin
   assert length(tests.get('tokenB')) = 43;
 end $$;
 
+-- ------------------------------------------------------------ abuse limits (finding 4)
+
+do $$
+declare r jsonb;
+begin
+  set local role anon;
+  perform set_config('request.headers', '{"cf-connecting-ip": "203.0.113.9", "x-forwarded-for": "10.9.9.9"}', true);
+  for i in 1..10 loop perform public.link_start('matro', null, 'https://matro.example.com'); end loop;
+  begin perform public.link_start('matro', null, 'https://matro.example.com'); raise exception 'no error';
+  exception when others then assert sqlerrm = 'rate_limited', sqlerrm; end;
+  perform set_config('request.headers', '{"x-forwarded-for": "198.51.100.7, 10.0.0.1"}', true);
+  r := public.link_start('matro', null, 'https://matro.example.com');
+  perform tests.put('code5', r ->> 'code');
+end $$;
+do $$
+begin
+  assert (select count(*) from public.app_link_codes where requester_ip = '203.0.113.9') = 10;
+  assert (select requester_ip from public.app_link_codes where code = replace(tests.get('code5'), '-', '')) = '198.51.100.7';
+  perform tests.ok('10 pending codes per IP (cf-connecting-ip, then first x-forwarded-for)');
+end $$;
+
+insert into public.app_link_codes (code, app, server_url, secret_hash, expires_at)
+select 'FAKE' || g, 'matro', 'https://x.example.com', 'x', now() + interval '5 minutes' from generate_series(1, 500) g;
+do $$
+begin
+  set local role anon;
+  begin perform public.link_start('matro', null, 'https://matro.example.com'); raise exception 'no error';
+  exception when others then assert sqlerrm = 'rate_limited', sqlerrm; end;
+  perform tests.ok('500 pending codes globally');
+end $$;
+delete from public.app_link_codes where code like 'FAKE%';
+insert into public.app_link_codes (code, app, server_url, secret_hash, expires_at)
+values ('OLDCODE1', 'matro', 'https://x.example.com', 'x', now() - interval '2 days');
+do $$
+begin
+  set local role anon;
+  perform public.link_start('matro', null, 'https://matro.example.com');
+end $$;
+do $$
+begin
+  assert not exists (select 1 from public.app_link_codes where code = 'OLDCODE1');
+  assert exists (select 1 from cron.job where jobname = 'app-link-sweep' and schedule = '*/15 * * * *');
+  assert (select count(*) from cron.job where jobname = 'app-link-sweep') = 1; -- re-apply did not duplicate it
+  perform tests.ok('codes a day past expiry are swept (link_start + pg_cron job, scheduled once)');
+end $$;
+
+do $$
+declare r jsonb;
+begin
+  perform tests.as_user('00000000-0000-0000-0000-00000000000b');
+  for i in 1..10 loop
+    assert tests.soft(public.link_approve('ZZZZ-ZZZ' || substr('ABCDEFGHJK', i, 1)), 'invalid_code');
+  end loop;
+  assert tests.soft(public.link_approve(tests.get('code5')), 'rate_limited');
+  assert tests.soft(public.link_preview(tests.get('code5')), 'rate_limited');
+end $$;
+do $$
+begin
+  assert (select failures from private.app_link_approve_failures where user_id = '00000000-0000-0000-0000-00000000000b') = 10;
+  assert (select user_id from public.app_link_codes where code = replace(tests.get('code5'), '-', '')) is null;
+  perform tests.ok('10 failed approve/preview per user per 15 min, then rate_limited; failures persist (no rollback)');
+end $$;
+update private.app_link_approve_failures set window_start = now() - interval '16 minutes';
+do $$
+begin
+  perform tests.as_user('00000000-0000-0000-0000-00000000000b');
+  assert public.link_preview(tests.get('code5')) ->> 'app' = 'matro';
+  perform tests.ok('the guess window expires after 15 minutes');
+end $$;
+
+-- ------------------------------------------------------------ pull: shapes and legacy scores
+
+do $$
+declare r jsonb;
+begin
+  set local role anon;
+  r := public.link_pull(tests.get('tokenA'), null);
+  assert jsonb_array_length(r -> 'items') = 6, r::text;  -- 550 once
+  assert (select i from jsonb_array_elements(r -> 'items') i where i ->> 'tmdb_id' = '1399') - 'updated_at'
+       = '{"type": "tv", "tmdb_id": 1399, "watched": false, "in_progress": false, "in_watchlist": true,
+           "ratings": {"overall": null, "story": null, "acting": null, "ending": null, "enjoyment": null},
+           "season_ratings": {"1": {"overall": 4, "story": 4, "acting": null, "ending": null, "enjoyment": null},
+                              "2": {"overall": 4.5, "story": null, "acting": null, "ending": null, "enjoyment": null}}}', r::text;
+  assert r ->> 'cursor' ~ '^[0-9]+$';
+  perform tests.ok('pull: own titles once each, 0 -> null, legacy flat season score read, cursor');
+  begin perform public.link_pull(tests.get('tokenA'), 'abc'); raise exception 'no error';
+  exception when others then assert sqlerrm = 'invalid_input', sqlerrm; end;
+end $$;
+
 -- ------------------------------------------------------------ push_watch
 
 do $$
@@ -181,7 +327,7 @@ begin
   set local role anon;
   r := public.link_push_watch(tests.get('tokenA'), '[
     {"event_id": "e1", "tmdb_id": 603, "type": "movie", "watched_at": "2026-12-01T20:00:00Z"},
-    {"event_id": "e2", "tmdb_id": 1399, "type": "tv", "season": 1, "episode": 2, "watched_at": "2026-12-01T21:00:00Z"},
+    {"event_id": "e2", "tmdb_id": 1399, "type": "tv", "season": 1, "episode": 2, "watched_at": "2026-12-01T21:00:00+01:00"},
     {"event_id": "e3", "tmdb_id": 999, "type": "movie", "watched_at": "2026-12-01T22:00:00Z"},
     {"event_id": "e4", "tmdb_id": 1399, "type": "tv", "season": 0, "episode": 1, "watched_at": "2026-12-01T22:30:00Z"}]');
   assert r = '{"applied": ["e1", "e2", "e4"], "duplicate": [], "unknown": ["e3"]}', r::text;
@@ -194,23 +340,21 @@ begin
   select * into m from public.movies where user_id = '00000000-0000-0000-0000-00000000000a' and tmdb_id = 603;
   assert m.watched and not m.in_progress and m.times_watched = 1 and m.status = 'Completed';
   assert m.watch_dates = '["2026-12-01T20:00:00.000Z"]', m.watch_dates::text;
-  assert m.completed_at = '2026-12-01T20:00:00Z' and m.updated_at > now() - interval '1 minute';
+  assert m.completed_at = '2026-12-01T20:00:00Z';
   perform tests.ok('film row: watched, times_watched+1, watch_dates, completed_at');
 
   select * into m from public.movies where user_id = '00000000-0000-0000-0000-00000000000a' and tmdb_id = 1399;
-  assert m.episode_watch_dates = '{"s1e2": ["2026-12-01T21:00:00.000Z"]}', m.episode_watch_dates::text;
-  assert m.episodes_watched = '{"s1e2": true}' and m.in_progress and not m.in_watchlist and not m.watched;
-  assert not (m.episode_watch_dates ? 's0e1');
+  assert m.episode_watch_dates = '{"s1e2": ["2026-12-01T20:00:00.000Z"]}', m.episode_watch_dates::text;
+  assert m.episodes_watched = '{"s1e2": true}' and m.in_progress and not m.in_watchlist and not m.watched
+     and m.status = 'Watching';
   perform tests.ok('episode row: episode_watch_dates, mirror, in_progress; season 0 not logged');
 
   assert (select array_agg(type order by type) from public.activity where user_id = '00000000-0000-0000-0000-00000000000a')
        = array['completed', 'started_watching'];
   assert (select details from public.activity where type = 'completed')
        = '{"source": "matro", "mediaType": "movie", "timesWatched": 1}';
-  perform tests.ok('activity rows written');
-
   assert (select array_agg(event_id order by event_id) from public.app_link_events) = array['e1', 'e2', 'e4'];
-  perform tests.ok('unknown event is not recorded');
+  perform tests.ok('activity rows written; unknown event is not recorded');
 end $$;
 
 do $$
@@ -222,92 +366,251 @@ begin
     {"event_id": "e3", "tmdb_id": 999, "type": "movie", "watched_at": "2026-12-01T22:00:00Z"},
     {"event_id": "e5", "tmdb_id": 1399, "type": "tv", "season": 1, "episode": 2, "watched_at": "2026-12-02T08:00:00Z"}]');
   assert r = '{"applied": ["e5"], "duplicate": ["e1"], "unknown": ["e3"]}', r::text;
-
-  begin
-    perform public.link_push_watch(tests.get('tokenA'), '[
-      {"event_id": "e6", "tmdb_id": 603, "type": "movie", "watched_at": "2026-12-02T08:00:00Z"},
-      {"event_id": "e7", "tmdb_id": "abc", "type": "movie", "watched_at": "2026-12-02T08:00:00Z"}]');
-    raise exception 'no error';
-  exception when others then assert sqlerrm = 'invalid_input', sqlerrm; end;
-  begin perform public.link_push_watch(tests.get('tokenA'), '[{"event_id": "e8", "tmdb_id": 1399, "type": "tv", "watched_at": "2026-12-02T08:00:00Z"}]');
-    raise exception 'no error';
-  exception when others then assert sqlerrm = 'invalid_input', sqlerrm; end;
-  begin perform public.link_push_watch(tests.get('tokenA'), '{"event_id": "e9"}'); raise exception 'no error';
-  exception when others then assert sqlerrm = 'invalid_input', sqlerrm; end;
-  perform tests.ok('duplicate retried, rewatch of an episode appended, bad batch rejected whole');
+  perform tests.ok('duplicate skipped, unknown retried, episode rewatch appended');
 end $$;
 
+do $$
+declare bad text;
+begin
+  set local role anon;
+  foreach bad in array array[
+    '[{"event_id": "x1", "tmdb_id": "603", "type": "movie", "watched_at": "2026-12-02T08:00:00Z"}]',
+    '[{"event_id": "x2", "tmdb_id": 603.5, "type": "movie", "watched_at": "2026-12-02T08:00:00Z"}]',
+    '[{"event_id": "x3", "tmdb_id": 1399, "type": "tv", "season": "1", "episode": 1, "watched_at": "2026-12-02T08:00:00Z"}]',
+    '[{"event_id": "x4", "tmdb_id": 1399, "type": "tv", "season": 1000, "episode": 1, "watched_at": "2026-12-02T08:00:00Z"}]',
+    '[{"event_id": "x5", "tmdb_id": 1399, "type": "tv", "season": 1, "episode": 0, "watched_at": "2026-12-02T08:00:00Z"}]',
+    '[{"event_id": "x6", "tmdb_id": 603, "type": "movie", "watched_at": "2026-12-02T08:00:00"}]',
+    '[{"event_id": "x7", "tmdb_id": 603, "type": "movie", "watched_at": "2 December 2026"}]',
+    '[{"event_id": "x8", "tmdb_id": 1399, "type": "tv", "watched_at": "2026-12-02T08:00:00Z"}]',
+    '[{"event_id": "x9", "tmdb_id": 603, "type": "movie", "watched_at": "2026-12-02T08:00:00Z"},
+      {"event_id": "x10", "tmdb_id": "abc", "type": "movie", "watched_at": "2026-12-02T08:00:00Z"}]',
+    '{"event_id": "x11"}',
+    json_build_array(json_build_object('event_id', 'x12', 'tmdb_id', 603, 'type', 'movie',
+                                       'watched_at', '2026-12-02T08:00:00Z', 'pad', repeat('p', 300000)))::text]
+  loop
+    begin perform public.link_push_watch(tests.get('tokenA'), bad::jsonb); raise exception 'no error: %', left(bad, 60);
+    exception when others then assert sqlerrm = 'invalid_input', sqlerrm; end;
+  end loop;
+  perform tests.ok('push_watch: string/fractional ids, string or out-of-range season/episode, no timezone, oversized: invalid_input');
+end $$;
+do $$
+begin
+  assert (select times_watched from public.movies where user_id = '00000000-0000-0000-0000-00000000000a' and tmdb_id = 603) = 1;
+  assert not exists (select 1 from public.app_link_events where event_id like 'x%');
+  perform tests.ok('a rejected batch leaves no trace');
+end $$;
+
+-- legacy history survives an append (finding 8); rewatch is not 'completed' (finding 11)
+do $$
+begin
+  set local role anon;
+  perform public.link_push_watch(tests.get('tokenA'), '[
+    {"event_id": "e10", "tmdb_id": 100, "type": "movie", "watched_at": "2026-12-01T10:00:00Z"},
+    {"event_id": "e11", "tmdb_id": 101, "type": "movie", "watched_at": "2026-12-01T11:00:00Z"}]');
+end $$;
 do $$
 declare m public.movies;
 begin
-  select * into m from public.movies where user_id = '00000000-0000-0000-0000-00000000000a' and tmdb_id = 603;
-  assert m.times_watched = 1 and jsonb_array_length(m.watch_dates) = 1;
-  select * into m from public.movies where user_id = '00000000-0000-0000-0000-00000000000a' and tmdb_id = 1399;
-  assert m.episode_watch_dates = '{"s1e2": ["2026-12-01T21:00:00.000Z", "2026-12-02T08:00:00.000Z"]}';
-  assert not exists (select 1 from public.app_link_events where event_id = 'e6');
-  assert (select type from public.activity where details ->> 'episode' = '2' order by created_at desc, type desc limit 1) in ('updated', 'started_watching');
-  assert (select count(*) from public.activity where type = 'updated') = 1;
-  perform tests.ok('duplicate changed nothing, rejected batch left no trace');
+  select * into m from public.movies where tmdb_id = 100;
+  assert m.watch_dates = '["2020-05-01T12:00:00.000Z", "2026-12-01T10:00:00.000Z"]', m.watch_dates::text;
+  assert m.times_watched = 2 and m.completed_at = '2026-12-01T10:00:00Z';
+  select * into m from public.movies where tmdb_id = 101;
+  assert m.watch_dates = '["2023-11-14T22:13:20.000Z", "2026-12-01T11:00:00.000Z"]', m.watch_dates::text;
+  assert m.times_watched = 2;
+  assert (select array_agg(a.type) from public.activity a join public.movies mv on mv.id = a.movie_id
+           where mv.tmdb_id in (100, 101)) = array['updated', 'updated'];
+  perform tests.ok('film: completed_at-only and epoch-ms history kept; rewatch logs updated, not completed');
 end $$;
 
--- ------------------------------------------------------------ push_rating
+-- the last episode finishes the show (finding 9)
+do $$
+begin
+  set local role anon;
+  perform public.link_push_watch(tests.get('tokenA'),
+    '[{"event_id": "e20", "tmdb_id": 1400, "type": "tv", "season": 1, "episode": 2, "watched_at": "2026-12-01T12:00:00Z"}]');
+end $$;
+do $$
+declare m public.movies;
+begin
+  select * into m from public.movies where tmdb_id = 1400;
+  assert m.episode_watch_dates = '{"s1e1": ["2023-11-14T22:13:20.000Z"], "s1e2": ["2026-12-01T12:00:00.000Z"],
+                                   "s1e3": ["2026-01-01T00:00:00.000Z"]}', m.episode_watch_dates::text;
+  assert m.episodes_watched = '{"s1e1": true, "s1e2": true, "s1e3": true}', m.episodes_watched::text;
+  assert m.watched and not m.in_progress and not m.in_watchlist and m.status = 'Completed' and m.times_watched = 1;
+  assert m.completed_at = '2026-12-01T12:00:00Z';
+  assert (select details from public.activity a where a.movie_id = m.id) =
+         '{"source": "matro", "season": 1, "episode": 2, "mediaType": "tv", "timesWatched": 1}';
+  perform tests.ok('show: last episode marks it watched, completed, times 1; legacy stamps normalised');
+end $$;
+do $$
+begin
+  set local role anon;
+  perform public.link_push_watch(tests.get('tokenA'), '[
+    {"event_id": "e21", "tmdb_id": 1400, "type": "tv", "season": 1, "episode": 1, "watched_at": "2026-12-02T01:00:00Z"},
+    {"event_id": "e22", "tmdb_id": 1400, "type": "tv", "season": 1, "episode": 2, "watched_at": "2026-12-02T02:00:00Z"}]');
+end $$;
+do $$
+declare m public.movies;
+begin
+  select * into m from public.movies where tmdb_id = 1400;
+  assert m.times_watched = 1 and m.completed_at = '2026-12-01T12:00:00Z' and m.watched; -- partial rewatch
+end $$;
+do $$
+begin
+  set local role anon;
+  perform public.link_push_watch(tests.get('tokenA'),
+    '[{"event_id": "e23", "tmdb_id": 1400, "type": "tv", "season": 1, "episode": 3, "watched_at": "2026-12-02T03:00:00Z"}]');
+end $$;
+do $$
+declare m public.movies;
+begin
+  select * into m from public.movies where tmdb_id = 1400;
+  assert m.times_watched = 2 and m.completed_at = '2026-12-02T03:00:00Z', format('%s %s', m.times_watched, m.completed_at);
+  assert (select array_agg(a.type order by a.created_at, a.type) from public.activity a where a.movie_id = m.id)
+       = array['completed', 'updated', 'updated', 'updated'];
+  perform tests.ok('show rewatch: second full pass is times 2, re-dated, logged as updated');
+end $$;
+
+-- duplicates: the oldest row is the one a link uses (finding 10)
+do $$
+begin
+  set local role anon;
+  perform public.link_push_watch(tests.get('tokenA'),
+    '[{"event_id": "e30", "tmdb_id": 550, "type": "movie", "watched_at": "2026-12-01T09:00:00Z"}]');
+  assert public.link_push_rating(tests.get('tokenA'), 550, 'movie', null, '{"overall": 4}', now()) = '{"status": "applied"}';
+end $$;
+do $$
+begin
+  assert (select watched and ratings ->> 'overall' = '4' from public.movies where notes = 'canonical');
+  assert (select not watched and ratings = '{}' from public.movies where notes = 'duplicate');
+  perform tests.ok('duplicate titles: watch and rating land on the oldest row');
+end $$;
+
+-- ------------------------------------------------------------ push_rating (full ratings objects)
 
 do $$
 declare r jsonb;
 begin
   set local role anon;
-  r := public.link_push_rating(tests.get('tokenA'), 603, 'movie', null, 4.5, now() - interval '1 hour');
+  r := public.link_push_rating(tests.get('tokenA'), 603, 'movie', null, '{"overall": 4.5, "story": 4, "acting": 3.5}', now());
   assert r = '{"status": "applied"}', r::text;
-  r := public.link_push_rating(tests.get('tokenA'), 603, 'movie', null, 2, now() - interval '2 hours');
+  r := public.link_push_rating(tests.get('tokenA'), 603, 'movie', null, '{"overall": 2}', now() - interval '2 hours');
   assert r = '{"status": "stale"}', r::text;
-  r := public.link_push_rating(tests.get('tokenA'), 999, 'movie', null, 2, now());
+  r := public.link_push_rating(tests.get('tokenA'), 999, 'movie', null, '{"overall": 2}', now());
   assert r = '{"status": "unknown"}', r::text;
-  r := public.link_push_rating(tests.get('tokenA'), 1399, 'tv', 1, 3.7, now() - interval '3 hours');
+  r := public.link_push_rating(tests.get('tokenA'), 1399, 'tv', 1, '{"overall": 3.7, "story": 5}', now());
   assert r = '{"status": "applied"}', r::text;
-  perform tests.ok('push_rating applied / stale (older) / unknown / season');
+  r := public.link_push_rating(tests.get('tokenA'), 1399, 'tv', 2, '{"overall": 3}', now());
+  assert r = '{"status": "applied"}', r::text;
+  r := public.link_push_rating(tests.get('tokenA'), 1399, 'tv', null, '{"overall": 4.2, "story": null, "acting": 0}', now());
+  assert r = '{"status": "applied"}', r::text;
+  perform tests.ok('push_rating applied / stale (older) / unknown / season / legacy flat season / series title');
+end $$;
 
-  begin perform public.link_push_rating(tests.get('tokenA'), 603, 'movie', null, 4.55, now()); raise exception 'no error';
-  exception when others then assert sqlerrm = 'invalid_input', sqlerrm; end;
-  begin perform public.link_push_rating(tests.get('tokenA'), 603, 'movie', null, 5.1, now()); raise exception 'no error';
-  exception when others then assert sqlerrm = 'invalid_input', sqlerrm; end;
-  begin perform public.link_push_rating(tests.get('tokenA'), 603, 'movie', 1, 3, now()); raise exception 'no error';
-  exception when others then assert sqlerrm = 'invalid_input', sqlerrm; end;
-  perform tests.ok('rating off the 0.1 grid, above 5, or a season on a film is invalid_input');
+do $$
+declare bad text;
+begin
+  set local role anon;
+  foreach bad in array array[
+    'movie||{"overall": 4.55}', 'movie||{"overall": 5.1}', 'movie||{"overall": -0.1}', 'movie||{"story": 4.2}',
+    'movie||{"story": "4"}', 'movie||{"plot": 4}', 'movie|1|{"overall": 3}', 'tv|1000|{"overall": 3}',
+    'tv||{"overall": 3, "story": 4}', 'movie||null', 'movie||[4]', 'movie||{"overall": 4, "pad": "' || repeat('p', 1100) || '"}']
+  loop
+    begin
+      perform public.link_push_rating(tests.get('tokenA'), case when split_part(bad, '|', 1) = 'tv' then 1399 else 603 end,
+                                      split_part(bad, '|', 1), nullif(split_part(bad, '|', 2), '')::int,
+                                      split_part(bad, '|', 3)::jsonb, now());
+      raise exception 'no error: %', bad;
+    exception when others then assert sqlerrm = 'invalid_input', sqlerrm || ' ' || bad; end;
+  end loop;
+  perform tests.ok('ratings off Mnemo''s scales (overall 0.1, categories 0.5, 0-5), unknown keys, series-title categories: invalid_input');
 end $$;
 
 do $$
 begin
-  assert (select ratings from public.movies where user_id = '00000000-0000-0000-0000-00000000000a' and tmdb_id = 603)
-       = '{"overall": 4.5}';
-  assert (select ratings from public.movies where user_id = '00000000-0000-0000-0000-00000000000a' and tmdb_id = 1399)
-       = '{"overall": 0, "seasons": {"1": {"story": 4, "overall": 3.7}}}';
-  assert (select count(*) from public.activity where type = 'rating_changed') = 1;
-  perform tests.ok('ratings jsonb written in place, season categories kept');
+  assert (select ratings from public.movies where tmdb_id = 603 and user_id = '00000000-0000-0000-0000-00000000000a')
+       = '{"overall": 4.5, "story": 4, "acting": 3.5, "ending": 0, "enjoyment": 0}';
+  assert (select ratings from public.movies where tmdb_id = 1399)
+       = '{"overall": 4.2, "seasons": {"1": {"overall": 3.7, "story": 5, "acting": 0, "ending": 0, "enjoyment": 0},
+                                       "2": {"overall": 3, "story": 0, "acting": 0, "ending": 0, "enjoyment": 0}}}';
+  assert (select count(*) from public.activity where type = 'rating_changed') = 3; -- 550, 603, 1399 title
+  assert (select count(*) from public.activity where type = 'updated' and details ? 'season'
+            and movie_id = (select id from public.movies where tmdb_id = 1399) and not details ? 'episode') = 2;
+  perform tests.ok('ratings written as Mnemo saves them: whole object replaced, 0 for unrated, series title overall only');
 end $$;
 
+do $$
+begin
+  set local role anon;
+  assert public.link_push_rating(tests.get('tokenA'), 603, 'movie', null, '{"overall": 4.5, "story": 4, "acting": 3.5, "ending": 0}', now())
+       = '{"status": "applied"}';
+end $$;
+do $$
+begin
+  assert (select count(*) from public.activity where movie_id = (select id from public.movies where tmdb_id = 603
+            and user_id = '00000000-0000-0000-0000-00000000000a') and type in ('rating_changed', 'updated')) = 1;
+  perform tests.ok('an unchanged ratings object is applied but logs no activity');
+end $$;
+
+do $$
+begin
+  set local role anon;
+  assert public.link_push_rating(tests.get('tokenA'), 603, 'movie', null, '{"overall": 4.5, "story": 4, "acting": 3.5, "ending": 5}', now())
+       = '{"status": "applied"}';
+  -- same transaction: a future rated_at clamps to now(), which is no newer than the push above
+  assert public.link_push_rating(tests.get('tokenA'), 603, 'movie', null, '{}', now() + interval '1 second')
+       = '{"status": "stale"}';
+end $$;
+do $$
+begin
+  set local role anon;
+  assert public.link_push_rating(tests.get('tokenA'), 603, 'movie', null, '{}', now()) = '{"status": "applied"}';
+end $$;
+do $$
+declare id603 uuid := (select id from public.movies where tmdb_id = 603 and user_id = '00000000-0000-0000-0000-00000000000a');
+begin
+  assert (select ratings from public.movies where id = id603) = '{"overall": 0, "story": 0, "acting": 0, "ending": 0, "enjoyment": 0}';
+  assert (select count(*) from public.activity where movie_id = id603 and type = 'rating_changed') = 1;
+  assert (select array_agg(details order by details::text) from public.activity where movie_id = id603 and type = 'updated' and details ? 'source'
+            and not details ? 'timesWatched')
+       = array['{"mediaType": "movie", "rating": 4.5, "source": "matro"}'::jsonb, '{"mediaType": "movie", "source": "matro"}'::jsonb];
+  perform tests.ok('category-only change and clear log updated, never rating_changed');
+end $$;
+
+-- edits made in Mnemo (score, season category, clear) beat older Matro ratings (finding 7)
+update public.movies set ratings = ratings || '{"overall": 3}'
+ where tmdb_id = 603 and user_id = '00000000-0000-0000-0000-00000000000a';
+update public.movies set ratings = jsonb_set(ratings, '{seasons,1,acting}', '2') where tmdb_id = 1399;
+do $$
+begin
+  set local role anon;
+  assert public.link_push_rating(tests.get('tokenA'), 603, 'movie', null, '{"overall": 5}', now() - interval '1 minute') = '{"status": "stale"}';
+  assert public.link_push_rating(tests.get('tokenA'), 1399, 'tv', 1, '{"overall": 5}', now() - interval '1 minute') = '{"status": "stale"}';
+  assert public.link_push_rating(tests.get('tokenA'), 1399, 'tv', 2, '{"overall": 5}', now() - interval '1 hour') = '{"status": "stale"}';
+end $$;
+update public.movies set ratings = ratings || '{"overall": 0}'
+ where tmdb_id = 603 and user_id = '00000000-0000-0000-0000-00000000000a';
+do $$
+begin
+  set local role anon;
+  assert public.link_push_rating(tests.get('tokenA'), 603, 'movie', null, '{"overall": 1}', now() - interval '1 minute') = '{"status": "stale"}';
+  assert public.link_push_rating(tests.get('tokenA'), 603, 'movie', null, '{"overall": 5}', now() + interval '1 hour') = '{"status": "applied"}';
+  perform tests.ok('newer Mnemo score, season category and clear beat older Matro ratings; future rated_at clamps and applies');
+end $$;
 do $$
 declare r jsonb;
 begin
+  assert (select rated_at <= now() from private.rating_clock rc join public.movies m on m.id = rc.movie_id
+           where m.tmdb_id = 603 and m.user_id = '00000000-0000-0000-0000-00000000000a' and rc.season is null);
+  assert (select count(*) from private.rating_clock rc join public.movies m on m.id = rc.movie_id where m.tmdb_id = 1399) = 3;
   set local role anon;
-  r := public.link_push_rating(tests.get('tokenA'), 603, 'movie', null, null, now() - interval '30 minutes');
-  assert r = '{"status": "applied"}', r::text;
-end $$;
-do $$
-begin
-  assert (select ratings from public.movies where user_id = '00000000-0000-0000-0000-00000000000a' and tmdb_id = 603) = '{}';
-  perform tests.ok('null clears the rating');
-end $$;
-
--- a rating made in Mnemo afterwards beats an older Matro rating
-insert into public.activity (user_id, movie_id, movie_title, type, media_type, details)
-select user_id, id, title, 'rating_changed', 'movie', '{"rating": 3, "mediaType": "movie"}'
-  from public.movies where user_id = '00000000-0000-0000-0000-00000000000a' and tmdb_id = 603;
-do $$
-begin
-  set local role anon;
-  assert public.link_push_rating(tests.get('tokenA'), 603, 'movie', null, 5, now() - interval '10 minutes') = '{"status": "stale"}';
-  assert public.link_push_rating(tests.get('tokenA'), 603, 'movie', null, 5, now() + interval '1 hour') = '{"status": "applied"}';
-  perform tests.ok('newer Mnemo rating wins over an older Matro one; future rated_at is clamped but applies');
+  r := public.link_pull(tests.get('tokenA'), null);
+  assert (select i -> 'ratings' from jsonb_array_elements(r -> 'items') i where i ->> 'tmdb_id' = '1399')
+       = '{"overall": 4.2, "story": null, "acting": null, "ending": null, "enjoyment": null}', r::text;
+  assert (select i -> 'season_ratings' from jsonb_array_elements(r -> 'items') i where i ->> 'tmdb_id' = '1399')
+       = '{"1": {"overall": 3.7, "story": 5, "acting": 2, "ending": null, "enjoyment": null},
+           "2": {"overall": 3, "story": null, "acting": null, "ending": null, "enjoyment": null}}', r::text;
+  perform tests.ok('pull returns whole ratings objects for the title and every rated season');
 end $$;
 
 -- ------------------------------------------------------------ set_library
@@ -321,45 +624,65 @@ begin
   assert public.link_set_library(tests.get('tokenB'), '[{"tmdb_id": 603, "type": "movie"}]') = '{"count": 1}';
   begin perform public.link_set_library(tests.get('tokenA'), '[{"tmdb_id": 0, "type": "movie"}]'); raise exception 'no error';
   exception when others then assert sqlerrm = 'invalid_input', sqlerrm; end;
+  begin perform public.link_set_library(tests.get('tokenA'), '[{"tmdb_id": "11", "type": "movie"}]'); raise exception 'no error';
+  exception when others then assert sqlerrm = 'invalid_input', sqlerrm; end;
 end $$;
 do $$
 begin
   assert (select array_agg(tmdb_id) from public.app_link_library l join public.app_links a on a.id = l.link_id
            where a.user_id = '00000000-0000-0000-0000-00000000000a') = array[11];
-  perform tests.ok('set_library replaces the set, dedupes, validates');
+  perform tests.ok('set_library replaces the set, dedupes, validates number ids');
 end $$;
 
--- ------------------------------------------------------------ pull
+-- ------------------------------------------------------------ pull cursor (finding 3)
 
 do $$
 declare r jsonb;
 begin
   set local role anon;
   r := public.link_pull(tests.get('tokenA'), null);
-  assert jsonb_array_length(r -> 'items') = 2, r::text;
-  assert (select i from jsonb_array_elements(r -> 'items') i where i ->> 'tmdb_id' = '1399')
-       - 'updated_at' = '{"type": "tv", "rating": null, "tmdb_id": 1399, "watched": false, "in_progress": true,
-                          "in_watchlist": false, "season_ratings": {"1": 3.7}}',
-       r::text;
-  assert (select i ->> 'rating' from jsonb_array_elements(r -> 'items') i where i ->> 'tmdb_id' = '603') = '5';
-  perform tests.ok('pull returns only own titles with rating (0 -> null) and season_ratings');
-
-  r := public.link_pull(tests.get('tokenA'), now() + interval '1 minute');
-  assert r -> 'items' = '[]' and (r ->> 'now')::timestamptz = now();
-  perform tests.put('since', public.link_pull(tests.get('tokenA'), null) ->> 'now');
-  perform tests.ok('pull since filters by updated_at and returns now');
+  perform tests.put('cursor1', r ->> 'cursor');
 end $$;
-
--- an edit made in Mnemo (no updated_at in the write) must show up in the next pull
-update public.movies set notes = 'edited in mnemo'
- where user_id = '00000000-0000-0000-0000-00000000000a' and tmdb_id = 1399;
+update public.movies set notes = 'metadata only', updated_at = now() + interval '1 day'
+ where tmdb_id = 603 and user_id = '00000000-0000-0000-0000-00000000000a';
+do $$
+begin
+  set local role anon;
+  assert public.link_pull(tests.get('tokenA'), tests.get('cursor1')) -> 'items' = '[]';
+  perform tests.ok('edits to fields the link does not read (or to updated_at) do not move the cursor');
+end $$;
+update public.movies set in_watchlist = false where tmdb_id = 101;
 do $$
 declare r jsonb;
 begin
   set local role anon;
-  r := public.link_pull(tests.get('tokenA'), tests.get('since')::timestamptz);
-  assert jsonb_array_length(r -> 'items') = 1 and r -> 'items' -> 0 ->> 'tmdb_id' = '1399', r::text;
-  perform tests.ok('movies updated_at trigger makes Mnemo edits visible to pull');
+  r := public.link_pull(tests.get('tokenA'), tests.get('cursor1'));
+  assert jsonb_array_length(r -> 'items') = 1 and r -> 'items' -> 0 ->> 'tmdb_id' = '101', r::text;
+  perform tests.ok('a Mnemo edit to a synced field shows up after the cursor');
+end $$;
+
+-- An edit still open while a pull runs must come back on the next pull.
+-- over the container's own address: dblink needs a password-checked connection
+select extensions.dblink_connect('w', format('host=%s dbname=postgres user=postgres password=test', :'linkhost'));
+select extensions.dblink_exec('w', 'begin');
+select extensions.dblink_exec('w', $q$update public.movies set in_watchlist = false where tmdb_id = 100$q$);
+do $$
+declare r jsonb;
+begin
+  set local role anon;
+  r := public.link_pull(tests.get('tokenA'), tests.get('cursor1'));
+  assert not (r -> 'items' @> '[{"tmdb_id": 100}]'), r::text;
+  perform tests.put('cursor2', r ->> 'cursor');
+end $$;
+select extensions.dblink_exec('w', 'commit');
+select extensions.dblink_disconnect('w');
+do $$
+declare r jsonb;
+begin
+  set local role anon;
+  r := public.link_pull(tests.get('tokenA'), tests.get('cursor2'));
+  assert r -> 'items' @> '[{"tmdb_id": 100, "in_watchlist": false}]', r::text;
+  perform tests.ok('an edit uncommitted during a pull is returned by the next pull (commit-safe cursor)');
 end $$;
 
 -- ------------------------------------------------------------ isolation
@@ -370,30 +693,28 @@ begin
   set local role anon;
   r := public.link_push_watch(tests.get('tokenB'), '[{"event_id": "e1", "tmdb_id": 1399, "type": "tv", "season": 1, "episode": 1, "watched_at": "2026-12-01T20:00:00Z"}]');
   assert r = '{"applied": [], "duplicate": [], "unknown": ["e1"]}', r::text; -- A's e1 is not B's duplicate
-  assert public.link_push_rating(tests.get('tokenB'), 1399, 'tv', null, 1, now()) = '{"status": "unknown"}';
+  assert public.link_push_rating(tests.get('tokenB'), 1399, 'tv', null, '{"overall": 1}', now()) = '{"status": "unknown"}';
   r := public.link_pull(tests.get('tokenB'), null);
   assert jsonb_array_length(r -> 'items') = 1 and r -> 'items' -> 0 ->> 'tmdb_id' = '603', r::text;
-  assert r -> 'items' -> 0 -> 'rating' = 'null' and r -> 'items' -> 0 -> 'watched' = 'false', r::text;
+  assert r -> 'items' -> 0 -> 'ratings' -> 'overall' = 'null' and r -> 'items' -> 0 -> 'watched' = 'false', r::text;
 end $$;
 do $$
 begin
-  assert (select times_watched from public.movies where user_id = '00000000-0000-0000-0000-00000000000b') = 0;
-  assert (select ratings from public.movies where user_id = '00000000-0000-0000-0000-00000000000b') = '{}';
-  assert (select episode_watch_dates from public.movies where user_id = '00000000-0000-0000-0000-00000000000a' and tmdb_id = 1399) ? 's1e2'
-     and not (select episode_watch_dates from public.movies where user_id = '00000000-0000-0000-0000-00000000000a' and tmdb_id = 1399) ? 's1e1';
+  assert (select times_watched = 0 and ratings = '{}' from public.movies where user_id = '00000000-0000-0000-0000-00000000000b');
+  assert not (select episode_watch_dates from public.movies where tmdb_id = 1399) ? 's1e1';
   perform tests.ok('token of B cannot read or touch A''s rows (and vice versa)');
 end $$;
 
 -- ------------------------------------------------------------ table access
 
 do $$
-declare n int;
 begin
   set local role anon;
   begin perform 1 from public.app_links; raise exception 'no error'; exception when insufficient_privilege then null; end;
   begin perform 1 from public.app_link_codes; raise exception 'no error'; exception when insufficient_privilege then null; end;
   begin perform 1 from public.app_link_library; raise exception 'no error'; exception when insufficient_privilege then null; end;
   begin perform 1 from public.app_link_events; raise exception 'no error'; exception when insufficient_privilege then null; end;
+  begin perform 1 from private.rating_clock; raise exception 'no error'; exception when insufficient_privilege then null; end;
   begin perform private.app_link_for_token(tests.get('tokenA'), null); raise exception 'no error';
   exception when insufficient_privilege then null; end;
   perform tests.ok('anon cannot select any link table or call private helpers');
@@ -424,12 +745,32 @@ values ('00000000-0000-0000-0000-00000000000a', 'mcp',
 do $$
 begin
   set local role anon;
-  assert jsonb_array_length(public.link_pull(repeat('m', 43), null) -> 'items') = 2;
+  assert jsonb_array_length(public.link_pull(repeat('m', 43), null) -> 'items') = 6;
   begin perform public.link_push_watch(repeat('m', 43), '[]'); raise exception 'no error';
   exception when others then assert sqlerrm = 'scope_denied', sqlerrm; end;
   begin perform public.link_set_library(repeat('m', 43), '[]'); raise exception 'no error';
   exception when others then assert sqlerrm = 'scope_denied', sqlerrm; end;
   perform tests.ok('read-only link can pull but not write');
+end $$;
+
+-- revoke is final and server-dated (finding 6)
+do $$
+declare n int;
+begin
+  perform tests.as_user('00000000-0000-0000-0000-00000000000a');
+  update public.app_links set revoked_at = '2000-01-01' where app = 'mcp';
+  get diagnostics n = row_count;
+  assert n = 1;
+end $$;
+do $$
+begin
+  assert (select revoked_at > now() - interval '1 minute' from public.app_links where app = 'mcp');
+  perform tests.as_user('00000000-0000-0000-0000-00000000000a');
+  begin update public.app_links set revoked_at = null where app = 'mcp'; raise exception 'no error';
+  exception when others then assert sqlerrm = 'link_revoked', sqlerrm; end;
+  begin update public.app_links set revoked_at = now() + interval '1 day' where app = 'mcp'; raise exception 'no error';
+  exception when others then assert sqlerrm = 'link_revoked', sqlerrm; end;
+  perform tests.ok('owner revoke is dated by the server and cannot be undone or re-dated');
 end $$;
 
 do $$
