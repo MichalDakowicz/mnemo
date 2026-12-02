@@ -6,7 +6,10 @@ import { supabase } from '@/lib/supabase';
 
 const COLUMNS = 'id, app, label, server_url, created_at, last_used_at, revoked_at';
 
-/** The signed-in user's live app links (RLS: own rows only). Shared by Settings and the title page. */
+/**
+ * The signed-in user's live app links (RLS: own rows only). Shared by Settings and the title page.
+ * Always refetched on mount and on focus: a link appears the moment Matro claims it, outside this app.
+ */
 export function useAppLinks() {
   const { user } = useAuth();
   const queryClient = useQueryClient();
@@ -15,6 +18,8 @@ export function useAppLinks() {
   const query = useQuery({
     queryKey,
     enabled: !!user,
+    staleTime: 0,
+    refetchOnWindowFocus: true,
     queryFn: async (): Promise<AppLink[]> => {
       const { data, error } = await supabase
         .from('app_links')
@@ -31,8 +36,9 @@ export function useAppLinks() {
       const { error } = await supabase.from('app_links').update({ revoked_at: new Date().toISOString() }).eq('id', id);
       if (error) throw error;
     },
-    onSuccess: () => {
-      void queryClient.invalidateQueries({ queryKey: ['app-links'] });
+    onSuccess: (_data, id) => {
+      // Gone from the list (and the title pages) now, not after the next fetch.
+      queryClient.setQueryData<AppLink[]>(queryKey, (old) => old?.filter((l) => l.id !== id));
       void queryClient.invalidateQueries({ queryKey: ['app-link-library'] });
     },
   });
