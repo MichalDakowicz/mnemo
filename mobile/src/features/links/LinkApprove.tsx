@@ -4,26 +4,52 @@ import { StyleSheet, TextInput, View } from 'react-native';
 import { Panel } from '@/components/ui/Panel';
 import { Pill } from '@/components/ui/Pill';
 import { Text } from '@/components/ui/Text';
-import { LINK_ERROR_COPY } from '@/lib/appLink';
+import { forgetLinkCode } from '@/features/auth/linkReturn';
+import { LINK_ERROR_COPY, appName, parseServerUrl, scopeWords, type LinkPreview } from '@/lib/appLink';
 import { colors } from '@/theme/colors';
 import { fonts } from '@/theme/fonts';
 
 import { useLinkApprove } from './useLinkApprove';
 
-/** Approve a Matro link. The code is shown and explained first; nothing binds until the button is pressed. */
+function Asking({ preview }: { preview: LinkPreview }) {
+  const server = parseServerUrl(preview.serverUrl);
+  const name = appName(preview.app);
+  return (
+    <View style={{ gap: 12 }}>
+      <Text tracking={-0.035} style={styles.big}>{name} wants to link to your account</Text>
+      <Fact label="Server"><Text mono style={styles.fact}>{server ? server.host : 'Not given'}</Text></Fact>
+      {preview.label ? <Fact label="Name"><Text style={styles.fact}>{preview.label}</Text></Fact> : null}
+      <Fact label="It will be able to">
+        {scopeWords(preview.scopes).map((w) => <Text key={w} style={styles.fact}>• {w}</Text>)}
+      </Fact>
+      <Text style={styles.note}>Nothing is ever added to your library. Only approve if you started this link yourself in {name}.</Text>
+    </View>
+  );
+}
+
+function Fact({ label, children }: { label: string; children: React.ReactNode }) {
+  return (
+    <View style={{ gap: 3 }}>
+      <Text style={styles.factLabel}>{label}</Text>
+      {children}
+    </View>
+  );
+}
+
+/** Approve a Matro link in two explicit steps: check the code (shows who asks for what), then approve. */
 export function LinkApprove({ initialCode }: { initialCode: string | null }) {
   const router = useRouter();
-  const { input, setInput, code, state, approve } = useLinkApprove(initialCode);
+  const { input, setInput, code, state, check, approve } = useLinkApprove(initialCode);
 
   if (state.phase === 'done') {
     const { approved } = state;
-    const app = approved.app === 'matro' ? 'Matro' : approved.app;
-    const where = approved.label || approved.serverUrl?.replace(/^https?:\/\//i, '').replace(/\/+$/, '');
+    const name = appName(approved.app);
+    const where = approved.label || parseServerUrl(approved.serverUrl)?.host;
     return (
       <Panel title="Linked">
         <View accessibilityRole="alert" style={{ gap: 8 }}>
-          <Text tracking={-0.035} style={styles.big}>{where ? `Linked to ${app} on ${where}.` : `Linked to ${app}.`}</Text>
-          <Text style={styles.note}>Go back to {app} to finish. You can revoke the link any time in Settings.</Text>
+          <Text tracking={-0.035} style={styles.big}>{where ? `Linked to ${name} on ${where}.` : `Linked to ${name}.`}</Text>
+          <Text style={styles.note}>Go back to {name} to finish. You can revoke the link any time in Settings.</Text>
         </View>
         <View style={styles.actions}>
           <Pill label="Linked apps" onPress={() => router.replace('/settings')} />
@@ -32,7 +58,8 @@ export function LinkApprove({ initialCode }: { initialCode: string | null }) {
     );
   }
 
-  const busy = state.phase === 'busy';
+  const previewing = state.phase === 'preview' || state.phase === 'approving';
+  const checking = state.phase === 'checking';
   return (
     <Panel title="Link code">
       <TextInput
@@ -45,24 +72,24 @@ export function LinkApprove({ initialCode }: { initialCode: string | null }) {
         autoComplete="off"
         spellCheck={false}
         maxLength={9}
-        returnKeyType="done"
-        onSubmitEditing={() => void approve()}
+        returnKeyType="search"
+        onSubmitEditing={check} // Done only checks the code; approving is the button below
         selectionColor={colors.primary}
         accessibilityLabel="Link code"
         style={[styles.code, input.length > 0 && !code && styles.codeBad]}
       />
-      {initialCode === null && !input ? <Text style={styles.note}>Matro shows this code in its account settings. Type it here.</Text> : null}
-      <Text style={styles.note}>
-        Approving lets Matro <Text style={styles.strong}>read your ratings and watchlist</Text> and{' '}
-        <Text style={styles.strong}>add ratings and watches</Text>. Nothing is ever added to your library. Only approve a code you
-        started yourself in Matro.
-      </Text>
+      {!input && state.phase === 'idle' ? <Text style={styles.note}>Matro shows this code in its account settings. Type it here.</Text> : null}
+      {previewing ? <Asking preview={state.preview} /> : null}
       {state.phase === 'error' ? (
         <Text accessibilityRole="alert" style={styles.error}>{LINK_ERROR_COPY[state.kind]}</Text>
       ) : null}
       <View style={styles.actions}>
-        <Pill variant="primary" label={busy ? 'Approving…' : 'Approve link'} disabled={!code || busy} onPress={() => void approve()} />
-        <Pill label="Cancel" onPress={() => router.replace('/')} />
+        {previewing ? (
+          <Pill variant="primary" label={state.phase === 'approving' ? 'Approving…' : 'Approve link'} disabled={state.phase === 'approving'} onPress={approve} />
+        ) : (
+          <Pill variant="primary" label={checking ? 'Checking…' : 'Check code'} disabled={!code || checking} onPress={check} />
+        )}
+        <Pill label="Cancel" onPress={() => { void forgetLinkCode(); router.replace('/'); }} />
       </View>
     </Panel>
   );
@@ -85,7 +112,8 @@ const styles = StyleSheet.create({
   codeBad: { borderColor: colors.warn },
   big: { fontSize: 20, fontWeight: '600' },
   note: { fontSize: 13, lineHeight: 20, color: colors.muted },
-  strong: { fontSize: 13, lineHeight: 20, color: colors.text, fontWeight: '500' },
+  factLabel: { fontSize: 12, color: colors.dim },
+  fact: { fontSize: 14, lineHeight: 21 },
   error: { fontSize: 13, lineHeight: 19, color: colors.warn },
   actions: { flexDirection: 'row', flexWrap: 'wrap', gap: 8 },
 });
