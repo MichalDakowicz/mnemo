@@ -1,4 +1,4 @@
-import { duplicateRowCount, findDuplicates } from '@/lib/duplicates';
+import { duplicateRowCount, findDuplicates, ownedRow } from '@/lib/duplicates';
 import type { Movie } from '@/types/movie';
 
 function movie(partial: Partial<Movie> & { id: string }): Movie {
@@ -148,5 +148,17 @@ describe('findDuplicates', () => {
   it('patches nothing when the copies are identical', () => {
     const groups = findDuplicates([movie({ id: 'a' }), movie({ id: 'b' })]);
     expect(groups[0].patch).toEqual({});
+  });
+});
+
+describe('ownedRow', () => {
+  it('picks the oldest copy, then the lowest id, whatever the list order', () => {
+    const rows = [
+      movie({ id: 'c', addedAt: '2026-03-01T00:00:00.000Z' }),
+      movie({ id: 'b', addedAt: '2026-01-01T00:00:00.000Z' }),
+      movie({ id: 'a', addedAt: '2026-01-01T00:00:00.000Z' }),
+    ];
+    expect(ownedRow(rows, rows[0].type, rows[0].tmdbId as number)?.id).toBe('a');
+    expect(ownedRow(rows, rows[0].type, 999)).toBeNull();
   });
 });

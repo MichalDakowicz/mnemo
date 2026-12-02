@@ -18,6 +18,7 @@ import {
   unlogEpisodeWatch,
   type EpisodeWatchLog,
 } from '@/lib/episodes';
+import { serialSaver, type SaveOutcome } from '@/lib/serialSave';
 import { pickStatus, type StatusKey } from '@/lib/titleStatus';
 import type { Movie } from '@/types/movie';
 
@@ -59,26 +60,30 @@ export function useTitleForm(movie: Movie | null) {
   const baseRef = useRef(base);
   const movieRef = useRef(movie);
   const updateRef = useRef(updateMovie);
-  const pending = useRef(false);
-  useEffect(() => {
-    formRef.current = form;
-    baseRef.current = base;
-    movieRef.current = movie;
-    updateRef.current = updateMovie;
+  // One save at a time per title; edits made while one is out are written right after it.
+  // The queue calls whichever `write` the latest render handed it (setWrite, in the effect).
+  const [{ saver, setWrite }] = useState(() => {
+    let current: () => Promise<SaveOutcome> = async () => 'done';
+    return {
+      saver: serialSaver(() => current()),
+      setWrite: (fn: () => Promise<SaveOutcome>) => {
+        current = fn;
+      },
+    };
   });
 
-  const flush = useCallback(async () => {
+  /** One write: what changed since the last save, JSON edits merged server-side (movie_patch_json). */
+  const write = async (): Promise<SaveOutcome> => {
     const f = formRef.current;
     const m = movieRef.current;
-    if (!f || !m || !pending.current) return;
-    pending.current = false;
-    const result = changedPayload(baseRef.current ?? f, f, m);
+    if (!f || !m) return 'done';
+    const result = changedPayload(baseRef.current ?? f, f, m, new Date().toISOString());
     // Radar's Save deletes a film left with no status; a click-to-save page must never do that.
-    if (result.remove) return;
+    if (result.remove) return 'done';
     const u = result.updates;
     if (Object.keys(u).length === 0) {
       setSaveState('saved');
-      return;
+      return 'done';
     }
     // Only moves that mean something to friends go to the activity feed, as one entry each.
     const moved = (key: 'watched' | 'inProgress' | 'inWatchlist') => key in u && u[key] !== m[key];
@@ -89,15 +94,37 @@ export function useTitleForm(movie: Movie | null) {
       ('ratings' in u && (u.ratings?.overall ?? 0) !== (m.ratings.overall ?? 0));
     setSaveState('saving');
     try {
-      await updateRef.current(m.id, u, { silent: !meaningful });
-      baseRef.current = f;
-      setBase(f);
-      setSaveState('saved');
+      await updateRef.current(m.id, u, { silent: !meaningful, patch: result.patch });
     } catch {
-      pending.current = true;
       setSaveState('error');
+      return 'error';
     }
-  }, []);
+    // The dates this save made up (a new watch, a finish) are now real: fold them into the
+    // form and the base, so the next save neither re-stamps nor re-sends them.
+    const saved: EditForm = {
+      ...f,
+      watchDates: u.watchDates ?? f.watchDates,
+      completedAt: 'completedAt' in u ? (u.completedAt ?? null) : f.completedAt,
+    };
+    const fold = (cur: EditForm | null) =>
+      cur && cur.watchDates === f.watchDates ? { ...cur, watchDates: saved.watchDates, completedAt: saved.completedAt } : cur;
+    baseRef.current = saved;
+    setBase(saved);
+    formRef.current = fold(formRef.current);
+    setForm(fold);
+    setSaveState('saved');
+    return 'done';
+  };
+
+  useEffect(() => {
+    formRef.current = form;
+    baseRef.current = base;
+    movieRef.current = movie;
+    updateRef.current = updateMovie;
+    setWrite(write);
+  });
+
+  const flush = useCallback(() => saver.flush(), [saver]);
 
   useEffect(() => {
     if (revision === 0) return;
@@ -107,11 +134,14 @@ export function useTitleForm(movie: Movie | null) {
   // Leaving the page writes whatever is still waiting.
   useEffect(() => () => void flush(), [flush]);
 
-  const commit = useCallback((fn: (f: EditForm) => EditForm) => {
-    setForm((f) => (f ? fn(f) : f));
-    pending.current = true;
-    setRevision((r) => r + 1);
-  }, []);
+  const commit = useCallback(
+    (fn: (f: EditForm) => EditForm) => {
+      setForm((f) => (f ? fn(f) : f));
+      saver.touch();
+      setRevision((r) => r + 1);
+    },
+    [saver],
+  );
   const update = (patch: Partial<EditForm>) => commit((f) => ({ ...f, ...patch }));
 
   const setStatus = (key: StatusKey) => commit((f) => ({ ...f, status: pickStatus(f.status, key) }));
@@ -195,7 +225,7 @@ export function useTitleForm(movie: Movie | null) {
 
   const remove = async () => {
     if (!movieRef.current) return;
-    pending.current = false;
+    saver.settle();
     await removeMovie(movieRef.current.id);
   };
 
@@ -216,10 +246,7 @@ export function useTitleForm(movie: Movie | null) {
     clearSeason,
     rewatchSeason,
     remove,
-    retrySave: () => {
-      pending.current = true;
-      void flush();
-    },
+    retrySave: () => void flush(),
   };
 }
 

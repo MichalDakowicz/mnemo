@@ -2,6 +2,7 @@ import { useQuery, useQueryClient } from '@tanstack/react-query';
 
 import { useAuth } from '@/features/auth/AuthProvider';
 import { dropMovie, moviesQueryKey, patchMovie, refreshMovie } from '@/hooks/moviesCache';
+import { PATCHED_COLUMNS, type MoviePatch } from '@/lib/moviePatch';
 import { applyMovieUpdate } from '@/lib/movieUpdate';
 import { normalizeMovie, toMovieRow, type MovieRow } from '@/lib/normalizeMovie';
 import { stripUndefined } from '@/lib/stripUndefined';
@@ -75,21 +76,36 @@ export function useMovies() {
     });
   };
 
-  const updateMovie = async (movieId: string, updates: Partial<Movie>, options: { silent?: boolean } = {}) => {
+  /**
+   * `options.patch` is the title form's way to write: its JSON edits (ratings, episodes, the
+   * film log) go through movie_patch_json, merged into the row as it is now, and only the
+   * plain columns of `updates` are written directly. `updates` still carries the JSON fields
+   * whole, for the preview and the activity rules.
+   */
+  const updateMovie = async (
+    movieId: string,
+    updates: Partial<Movie>,
+    options: { silent?: boolean; patch?: MoviePatch | null } = {},
+  ) => {
     if (!user) return;
 
     const currentMovie = query.data?.find((m) => m.id === movieId);
-    const row = stripUndefined(toMovieRow(updates));
+    const row: Record<string, unknown> = stripUndefined(toMovieRow(updates));
+    if (options.patch !== undefined) for (const column of PATCHED_COLUMNS) delete row[column];
 
     // Show the change at once and let the write catch up: the list used to move
     // only after the update, the activity insert and a re-read had each come back.
     if (currentMovie) patchMovie(queryClient, user.id, applyMovieUpdate(currentMovie, updates));
 
-    const { error } = await supabase.from('movies').update(row).eq('id', movieId);
-    if (error) {
+    const { error } =
+      Object.keys(row).length > 0 ? await supabase.from('movies').update(row).eq('id', movieId) : { error: null };
+    const { error: patchError } = options.patch
+      ? await supabase.rpc('movie_patch_json', { p_movie_id: movieId, p_patch: options.patch })
+      : { error: null };
+    if (error || patchError) {
       // The preview was wrong; the server's copy is the truth.
       void refreshMovie(queryClient, user.id, movieId);
-      throw error;
+      throw error ?? patchError;
     }
 
     if (currentMovie && !options.silent) {

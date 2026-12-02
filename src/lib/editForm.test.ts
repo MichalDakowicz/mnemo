@@ -443,7 +443,7 @@ describe('fromMovie / buildMoviePayload round trip', () => {
 describe('changedPayload', () => {
   it('sends nothing when nothing changed', () => {
     const base = fromMovie(BASE_MOVIE);
-    expect(changedPayload(base, { ...base }, BASE_MOVIE)).toEqual({ remove: false, updates: {} });
+    expect(changedPayload(base, { ...base }, BASE_MOVIE)).toEqual({ remove: false, updates: {}, patch: null });
   });
 
   it('sends only the edited field, so a watch synced in meanwhile survives', () => {
@@ -451,7 +451,7 @@ describe('changedPayload', () => {
     // Matro logged a watch while the page was open; the form still holds the old state.
     const synced: Movie = { ...BASE_MOVIE, watched: true, inWatchlist: false, timesWatched: 1, watchDates: [ISO], completedAt: ISO };
     const result = changedPayload(base, { ...base, notes: 'great' }, synced);
-    expect(result).toEqual({ remove: false, updates: { notes: 'great' } });
+    expect(result).toEqual({ remove: false, updates: { notes: 'great' }, patch: null });
   });
 
   it('sends the watch fields when the edit touched them', () => {
@@ -471,6 +471,26 @@ describe('changedPayload', () => {
     const result = changedPayload(base, form, show);
     if (result.remove) throw new Error('unexpected removal');
     expect(Object.keys(result.updates).sort()).toEqual(['episodeWatchDates', 'episodesWatched']);
+    expect(result.patch).toEqual({ episode_watch_dates: { s1e1: [ISO] }, episodes_watched: { s1e1: true } });
+  });
+
+  it('patches one season, not the whole ratings object', () => {
+    const show: Movie = { ...BASE_MOVIE, type: 'tv', numberOfSeasons: 2, ratings: { overall: 4, seasons: { 1: { overall: 4 }, 2: { overall: 3 } } } };
+    const base = fromMovie(show);
+    const form: EditForm = { ...base, seasonRatings: { ...base.seasonRatings, 2: { ...base.seasonRatings[2], story: 4.5 } } };
+    const result = changedPayload(base, form, show);
+    if (result.remove) throw new Error('unexpected removal');
+    expect(result.patch).toEqual({ ratings: { seasons: { 2: { overall: 3, story: 4.5, acting: 0, ending: 0, enjoyment: 0 } } } });
+  });
+
+  it('stamps a new film watch with the one `now` it is given', () => {
+    const film: Movie = { ...BASE_MOVIE, watched: true, inWatchlist: false, timesWatched: 1, watchDates: [ISO], completedAt: ISO };
+    const base = fromMovie(film);
+    const form: EditForm = { ...base, status: { ...base.status, timesWatched: 2 } };
+    const result = changedPayload(base, form, film, LATER);
+    if (result.remove) throw new Error('unexpected removal');
+    expect(result.patch).toEqual({ watch_dates: { add: [LATER] } });
+    expect(result.updates).toMatchObject({ timesWatched: 2, completedAt: LATER, watchDates: [ISO, LATER] });
   });
 
   it('still reports a removal', () => {
