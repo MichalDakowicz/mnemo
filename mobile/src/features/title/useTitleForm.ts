@@ -18,11 +18,16 @@ import {
   unlogEpisodeWatch,
   type EpisodeWatchLog,
 } from '@/lib/episodes';
-import { serialSaver, type SaveOutcome } from '@/lib/serialSave';
+import { saveId, serialSaver, type SaveOutcome } from '@/lib/serialSave';
 import { pickStatus, type StatusKey } from '@/lib/titleStatus';
 import type { Movie } from '@/types/movie';
 
 export type SaveState = 'idle' | 'saving' | 'saved' | 'error';
+
+// Edits whose save failed, by title, so leaving the page and coming back (or the write that
+// failed after the page closed) does not lose them: the page reopens with them and retries.
+// shortcut: lives as long as the tab/app process, not across reloads; persist it if that bites.
+const unsaved = new Map<string, { form: EditForm; base: EditForm }>();
 type RatingKey = 'overall' | 'story' | 'acting' | 'ending' | 'enjoyment';
 
 const SAVE_DELAY_MS = 700;
@@ -48,8 +53,9 @@ export function useTitleForm(movie: Movie | null) {
   if (movie && initFor !== movie.id) {
     setInitFor(movie.id);
     const loaded = fromMovie(movie);
-    setForm(loaded);
-    setBase(loaded);
+    const draft = unsaved.get(movie.id);
+    setForm(draft?.form ?? loaded);
+    setBase(draft?.base ?? loaded);
   } else if (!movie && initFor) {
     setInitFor(null);
     setForm(null);
@@ -60,6 +66,7 @@ export function useTitleForm(movie: Movie | null) {
   const baseRef = useRef(base);
   const movieRef = useRef(movie);
   const updateRef = useRef(updateMovie);
+  const lastAttempt = useRef<{ body: string; id: string } | null>(null);
   // One save at a time per title; edits made while one is out are written right after it.
   // The queue calls whichever `write` the latest render handed it (setWrite, in the effect).
   const [{ saver, setWrite }] = useState(() => {
@@ -94,11 +101,18 @@ export function useTitleForm(movie: Movie | null) {
       ('ratings' in u && (u.ratings?.overall ?? 0) !== (m.ratings.overall ?? 0));
     setSaveState('saving');
     try {
-      await updateRef.current(m.id, u, { silent: !meaningful, patch: result.patch });
+      // A retry of the same payload reuses its id, so a save whose answer was lost is not applied twice.
+      const fields = f.type === 'tv' ? { undated_watches: f.status.undatedWatches ?? 0 } : undefined;
+      const body = JSON.stringify([m.id, u, result.patch, fields]);
+      if (lastAttempt.current?.body !== body) lastAttempt.current = { body, id: saveId() };
+      await updateRef.current(m.id, u, { silent: !meaningful, save: { id: lastAttempt.current.id, ops: result.patch, fields } });
     } catch {
+      unsaved.set(m.id, { form: formRef.current ?? f, base: baseRef.current ?? f });
       setSaveState('error');
       return 'error';
     }
+    lastAttempt.current = null;
+    unsaved.delete(m.id);
     // The dates this save made up (a new watch, a finish) are now real: fold them into the
     // form and the base, so the next save neither re-stamps nor re-sends them.
     const saved: EditForm = {
@@ -125,6 +139,14 @@ export function useTitleForm(movie: Movie | null) {
   });
 
   const flush = useCallback(() => saver.flush(), [saver]);
+
+  // Reopened with edits whose save had failed: queue them again.
+  useEffect(() => {
+    if (initFor && unsaved.has(initFor)) {
+      saver.touch();
+      void flush();
+    }
+  }, [initFor, saver, flush]);
 
   useEffect(() => {
     if (revision === 0) return;

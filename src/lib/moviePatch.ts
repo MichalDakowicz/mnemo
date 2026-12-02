@@ -1,18 +1,18 @@
-// The title form's JSON edits at edit granularity, for movie_patch_json (supabase/migrations,
-// app_links): one season's ratings, one episode key, the stamps added to or dropped from a
-// film's log. The database merges them into the row as it is at write time, so whatever
-// arrived from Matro meanwhile - another season's score, another episode - survives.
+// The title form's JSON edits at the finest grain, for movie_save (supabase/migrations,
+// app_links): single rating fields (per season too), single stamps added to or dropped from
+// an episode or a film's log. The database merges them into the row as it is at write time,
+// so whatever arrived from Matro meanwhile - another score, another watch - survives.
 
 import type { Movie } from '@/types/movie';
 
 export type MoviePatch = {
-  ratings?: { set?: Record<string, number | null>; seasons?: Record<string, object | null> };
-  episode_watch_dates?: Record<string, string[] | null>;
+  ratings?: { set?: Record<string, number | null>; seasons?: Record<string, Record<string, number | null> | null> };
+  episodes?: Record<string, { add?: string[]; remove?: string[] }>;
   episodes_watched?: Record<string, true | null>;
   watch_dates?: { add?: string[]; remove?: string[] };
 };
 
-/** Columns the patch carries; a save sends them through movie_patch_json, never whole. */
+/** Columns the patch carries; a save sends them as ops through movie_save, never whole. */
 export const PATCHED_COLUMNS = ['ratings', 'episode_watch_dates', 'episodes_watched', 'watch_dates'] as const;
 
 const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
@@ -44,16 +44,22 @@ export function moviePatch(prior: Partial<Movie>, next: Partial<Movie>): MoviePa
     for (const k of changedKeys(before, after)) {
       (ratings.set ??= {})[k] = typeof after[k] === 'number' ? (after[k] as number) : null;
     }
-    const bs = beforeSeasons as Record<string, object> | undefined;
-    const as = afterSeasons as Record<string, object> | undefined;
-    for (const k of changedKeys(bs, as)) (ratings.seasons ??= {})[k] = as?.[k] ?? null;
+    const bs = beforeSeasons as Record<string, Record<string, number>> | undefined;
+    const as = afterSeasons as Record<string, Record<string, number>> | undefined;
+    for (const k of changedKeys(bs, as)) {
+      const fields: Record<string, number | null> = {};
+      for (const f of changedKeys(bs?.[k], as?.[k])) fields[f] = typeof as?.[k]?.[f] === 'number' ? as[k][f] : null;
+      (ratings.seasons ??= {})[k] = as?.[k] ? fields : null;
+    }
     if (ratings.set || ratings.seasons) patch.ratings = ratings;
   }
 
   const beforeLog = prior.episodeWatchDates as Record<string, string[]> | undefined;
   const afterLog = next.episodeWatchDates as Record<string, string[]> | undefined;
   for (const k of changedKeys(beforeLog, afterLog)) {
-    (patch.episode_watch_dates ??= {})[k] = afterLog?.[k]?.length ? afterLog[k] : null;
+    const add = minus(afterLog?.[k] ?? [], beforeLog?.[k] ?? []);
+    const remove = minus(beforeLog?.[k] ?? [], afterLog?.[k] ?? []);
+    (patch.episodes ??= {})[k] = { ...(add.length ? { add } : {}), ...(remove.length ? { remove } : {}) };
   }
 
   for (const k of changedKeys(prior.episodesWatched, next.episodesWatched)) {

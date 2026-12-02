@@ -471,16 +471,16 @@ describe('changedPayload', () => {
     const result = changedPayload(base, form, show);
     if (result.remove) throw new Error('unexpected removal');
     expect(Object.keys(result.updates).sort()).toEqual(['episodeWatchDates', 'episodesWatched']);
-    expect(result.patch).toEqual({ episode_watch_dates: { s1e1: [ISO] }, episodes_watched: { s1e1: true } });
+    expect(result.patch).toEqual({ episodes: { s1e1: { add: [ISO] } }, episodes_watched: { s1e1: true } });
   });
 
-  it('patches one season, not the whole ratings object', () => {
+  it('patches one field of one season, not the whole ratings object', () => {
     const show: Movie = { ...BASE_MOVIE, type: 'tv', numberOfSeasons: 2, ratings: { overall: 4, seasons: { 1: { overall: 4 }, 2: { overall: 3 } } } };
     const base = fromMovie(show);
     const form: EditForm = { ...base, seasonRatings: { ...base.seasonRatings, 2: { ...base.seasonRatings[2], story: 4.5 } } };
     const result = changedPayload(base, form, show);
     if (result.remove) throw new Error('unexpected removal');
-    expect(result.patch).toEqual({ ratings: { seasons: { 2: { overall: 3, story: 4.5, acting: 0, ending: 0, enjoyment: 0 } } } });
+    expect(result.patch).toEqual({ ratings: { seasons: { 2: { story: 4.5 } } } });
   });
 
   it('stamps a new film watch with the one `now` it is given', () => {

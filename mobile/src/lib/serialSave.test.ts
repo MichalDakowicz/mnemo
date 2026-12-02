@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
-import { serialSaver, type SaveOutcome } from './serialSave';
+import { saveId, serialSaver, type SaveOutcome } from './serialSave';
 
 function deferred() {
   let resolve!: (v: SaveOutcome) => void;
@@ -73,5 +73,33 @@ describe('serialSaver', () => {
     saver.settle();
     await saver.flush();
     expect(calls).toBe(0);
+    // and an empty flush does not leave the queue stuck
+    saver.touch();
+    await saver.flush();
+    expect(calls).toBe(1);
+  });
+});
+
+describe('serialSaver, flush during a write', () => {
+  it('returns the running loop, so awaiting it waits for the write in flight', async () => {
+    let release!: () => void;
+    const saver = serialSaver(() => new Promise<SaveOutcome>((r) => (release = () => r('done'))));
+    saver.touch();
+    const first = saver.flush();
+    const second = saver.flush();
+    expect(second).toBe(first);
+    let done = false;
+    void second.then(() => (done = true));
+    await Promise.resolve();
+    expect(done).toBe(false);
+    release();
+    await second;
+    expect(done).toBe(true);
+  });
+});
+
+describe('saveId', () => {
+  it('looks like a uuid', () => {
+    expect(saveId()).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/);
   });
 });
