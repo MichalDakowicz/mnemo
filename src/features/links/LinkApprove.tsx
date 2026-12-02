@@ -1,30 +1,52 @@
 import { Link } from 'react-router-dom';
 
-import { LINK_ERROR_COPY } from '@/lib/appLink';
+import { forgetLinkCode } from '@/features/auth/ReturnTo';
+import { LINK_ERROR_COPY, appName, parseServerUrl, scopeWords, type LinkPreview } from '@/lib/appLink';
 
 import { useLinkApprove } from './useLinkApprove';
 
-/** Approve a Matro link. The code is shown and explained first; nothing binds until the button is pressed. */
+function Asking({ preview }: { preview: LinkPreview }) {
+  const server = parseServerUrl(preview.serverUrl);
+  const name = appName(preview.app);
+  return (
+    <div className="link-ask">
+      <p className="link-big">{name} wants to link to your account</p>
+      <dl className="link-facts">
+        <dt>Server</dt>
+        <dd className="mono">{server ? server.host : 'Not given'}</dd>
+        {preview.label ? (<><dt>Name</dt><dd>{preview.label}</dd></>) : null}
+        <dt>It will be able to</dt>
+        <dd>
+          <ul>{scopeWords(preview.scopes).map((w) => <li key={w}>{w}</li>)}</ul>
+        </dd>
+      </dl>
+      <p className="link-note">Nothing is ever added to your library. Only approve if you started this link yourself in {name}.</p>
+    </div>
+  );
+}
+
+/** Approve a Matro link in two explicit steps: check the code (shows who asks for what), then approve. */
 export function LinkApprove({ initialCode }: { initialCode: string | null }) {
-  const { input, setInput, code, state, approve } = useLinkApprove(initialCode);
+  const { input, setInput, code, state, check, approve } = useLinkApprove(initialCode);
 
   if (state.phase === 'done') {
     const { approved } = state;
-    const app = approved.app === 'matro' ? 'Matro' : approved.app;
-    const where = approved.label || approved.serverUrl?.replace(/^https?:\/\//i, '').replace(/\/+$/, '');
+    const name = appName(approved.app);
+    const where = approved.label || parseServerUrl(approved.serverUrl)?.host;
     return (
       <div className="panel link-card" role="status">
         <h2>Linked</h2>
-        <p className="link-big">{where ? `Linked to ${app} on ${where}.` : `Linked to ${app}.`}</p>
-        <p className="link-note">Go back to {app} to finish. You can revoke the link any time in Settings.</p>
+        <p className="link-big">{where ? `Linked to ${name} on ${where}.` : `Linked to ${name}.`}</p>
+        <p className="link-note">Go back to {name} to finish. You can revoke the link any time in Settings.</p>
         <div className="link-actions"><Link className="pill" to="/settings">Linked apps</Link></div>
       </div>
     );
   }
 
-  const busy = state.phase === 'busy';
+  const previewing = state.phase === 'preview' || state.phase === 'approving';
+  const checking = state.phase === 'checking';
   return (
-    <form className="panel link-card" onSubmit={(e) => { e.preventDefault(); void approve(); }}>
+    <form className="panel link-card" onSubmit={(e) => { e.preventDefault(); check(); }}>
       <h2>Link code</h2>
       <label className="sr" htmlFor="link-code">Link code</label>
       <input
@@ -36,18 +58,20 @@ export function LinkApprove({ initialCode }: { initialCode: string | null }) {
         autoComplete="off"
         autoCapitalize="characters"
         spellCheck={false}
-        inputMode="text"
         aria-invalid={input.length > 0 && !code}
       />
-      {initialCode === null && !input ? <p className="link-note">Matro shows this code in its account settings. Type it here.</p> : null}
-      <p className="link-note">
-        Approving lets Matro <strong>read your ratings and watchlist</strong> and <strong>add ratings and watches</strong>.
-        Nothing is ever added to your library. Only approve a code you started yourself in Matro.
-      </p>
+      {!input && state.phase === 'idle' ? <p className="link-note">Matro shows this code in its account settings. Type it here.</p> : null}
+      {previewing ? <Asking preview={state.preview} /> : null}
       {state.phase === 'error' ? <p className="link-error" role="alert">{LINK_ERROR_COPY[state.kind]}</p> : null}
       <div className="link-actions">
-        <button type="submit" className="pill primary" disabled={!code || busy}>{busy ? 'Approving…' : 'Approve link'}</button>
-        <Link className="pill" to="/">Cancel</Link>
+        {previewing ? (
+          <button type="button" className="pill primary" disabled={state.phase === 'approving'} onClick={approve}>
+            {state.phase === 'approving' ? 'Approving…' : 'Approve link'}
+          </button>
+        ) : (
+          <button type="submit" className="pill primary" disabled={!code || checking}>{checking ? 'Checking…' : 'Check code'}</button>
+        )}
+        <Link className="pill" to="/" onClick={forgetLinkCode}>Cancel</Link>
       </div>
     </form>
   );
