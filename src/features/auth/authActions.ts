@@ -1,10 +1,13 @@
 import { supabase } from '@/lib/supabase';
 
+import { rememberReturnTo } from './ReturnTo';
+
 /**
  * Google OAuth against Mnemo's Supabase project. The page redirects out and back;
  * supabase-js reads the code from the URL.
  */
 export async function signInWithGoogle() {
+  rememberReturnTo();
   const { error } = await supabase.auth.signInWithOAuth({
     provider: 'google',
     options: { redirectTo: window.location.origin + '/' },

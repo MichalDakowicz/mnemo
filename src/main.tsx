@@ -5,6 +5,7 @@ import { BrowserRouter } from 'react-router-dom';
 
 import { AuthGate } from '@/features/auth/AuthGate';
 import { AuthProvider } from '@/features/auth/AuthProvider';
+import { ReturnTo } from '@/features/auth/ReturnTo';
 import { MoviesSync } from '@/features/movies/MoviesSync';
 import { queryClient } from '@/lib/queryClient';
 
@@ -19,6 +20,7 @@ createRoot(document.getElementById('root')!).render(
         <AuthGate>
           <BrowserRouter>
             <MoviesSync />
+            <ReturnTo />
             <App />
           </BrowserRouter>
         </AuthGate>
