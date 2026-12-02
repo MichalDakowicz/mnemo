@@ -59,7 +59,7 @@ do $$
 declare t text;
 begin
   foreach t in array array['public.app_links', 'public.app_link_codes', 'public.app_link_library', 'public.app_link_events',
-                           'private.title_sync', 'private.rating_clock', 'private.app_link_approve_failures', 'private.app_link_budget'] loop
+                           'private.title_sync', 'private.rating_clock', 'private.app_link_approve_failures', 'private.app_link_budget', 'private.movie_saves'] loop
     assert not has_table_privilege('anon', t, 'SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER'), 'anon ' || t;
     assert not has_table_privilege('authenticated', t, 'INSERT,DELETE,TRUNCATE,REFERENCES,TRIGGER'), 'authenticated ' || t;
   end loop;
@@ -900,7 +900,7 @@ begin
   perform tests.ok('owner sees only own link/library rows, can touch only revoked_at, codes/events hidden');
 end $$;
 
--- ------------------------------------------------------------ movie_patch_json (re-review 3)
+-- ------------------------------------------------------------ movie_save (round 3: 1, 2)
 
 -- Matro adds a season 3 score and an episode watch while the title page is open
 do $$
@@ -914,55 +914,116 @@ do $$
 declare id1399 uuid := (select id from public.movies where tmdb_id = 1399);
 begin
   perform tests.as_user('00000000-0000-0000-0000-00000000000a');
-  assert public.movie_patch_json(id1399, '{
-    "ratings": {"seasons": {"1": {"overall": 2.5, "story": 3, "acting": 0, "ending": 0, "enjoyment": 0}}},
-    "episode_watch_dates": {"s1e5": ["2026-12-02T10:00:00.000Z"]},
-    "episodes_watched": {"s1e5": true}}') = '{"ok": true}';
+  assert public.movie_save(id1399, '{"notes": "seen it"}', '{
+    "ratings": {"seasons": {"1": {"story": 3}}},
+    "episodes": {"s1e5": {"add": ["2026-12-02T10:00:00+01:00"]}}}', '11111111-1111-1111-1111-111111111111') ->> 'duplicate' = 'false';
+  -- the same save retried (lost response): nothing happens twice
+  assert public.movie_save(id1399, '{"notes": "seen it"}', '{
+    "ratings": {"seasons": {"1": {"story": 3}}},
+    "episodes": {"s1e5": {"add": ["2026-12-02T10:00:00+01:00"]}}}', '11111111-1111-1111-1111-111111111111') ->> 'duplicate' = 'true';
 end $$;
 do $$
 declare m public.movies;
 begin
   select * into m from public.movies where tmdb_id = 1399;
-  assert m.ratings -> 'seasons' -> '1' = '{"overall": 2.5, "story": 3, "acting": 0, "ending": 0, "enjoyment": 0}', m.ratings::text;
-  assert m.ratings -> 'seasons' -> '3' ->> 'overall' = '4' and m.ratings ->> 'overall' = '4.2', m.ratings::text;
-  assert m.episode_watch_dates ? 's1e7' and m.episode_watch_dates ? 's1e2'
-     and m.episode_watch_dates -> 's1e5' = '["2026-12-02T10:00:00.000Z"]', m.episode_watch_dates::text;
-  assert m.episodes_watched ? 's1e7' and m.episodes_watched ? 's1e5';
-  perform tests.ok('movie_patch_json merges one season and one episode into the row as it is now');
+  assert m.notes = 'seen it';
+  assert m.ratings -> 'seasons' -> '1' ->> 'story' = '3' and m.ratings -> 'seasons' -> '1' ->> 'overall' = '3.7', m.ratings::text;
+  assert m.ratings -> 'seasons' -> '3' ->> 'overall' = '4', m.ratings::text;
+  assert m.episode_watch_dates -> 's1e5' = '["2026-12-02T09:00:00.000Z"]' and m.episode_watch_dates ? 's1e7', m.episode_watch_dates::text;
+  assert m.episodes_watched ? 's1e5' and m.episodes_watched ? 's1e7';
+  perform tests.ok('movie_save: one transaction, one season field and one stamp merged, new stamp in canonical ISO, retry is a no-op');
+end $$;
+
+-- Matro logs the same episode again; the page removes only the stamp it knew
+do $$
+begin
+  set local role anon;
+  perform public.link_push_watch(tests.get('tokenA'),
+    '[{"event_id": "e61", "tmdb_id": 1399, "type": "tv", "season": 1, "episode": 5, "watched_at": "2026-12-02T11:00:00Z"}]');
 end $$;
 do $$
 declare id1399 uuid := (select id from public.movies where tmdb_id = 1399);
 begin
   perform tests.as_user('00000000-0000-0000-0000-00000000000a');
-  perform public.movie_patch_json(id1399, '{"episode_watch_dates": {"s1e5": null}, "episodes_watched": {"s1e5": null},
-                                            "ratings": {"set": {"overall": null}}}');
+  perform public.movie_save(id1399, '{}', '{"episodes": {"s1e5": {"remove": ["2026-12-02T09:00:00.000Z"]}},
+                                            "ratings": {"set": {"overall": null}}}', gen_random_uuid());
 end $$;
 do $$
 declare m public.movies;
 begin
   select * into m from public.movies where tmdb_id = 1399;
-  assert not (m.episode_watch_dates ? 's1e5') and not (m.episodes_watched ? 's1e5') and m.episode_watch_dates ? 's1e7';
+  assert m.episode_watch_dates -> 's1e5' = '["2026-12-02T11:00:00.000Z"]', m.episode_watch_dates::text;
   assert not (m.ratings ? 'overall') and m.ratings -> 'seasons' ? '3';
-  perform tests.ok('null removes an episode key or a rating field and leaves the rest');
+  perform tests.ok('episode stamps merge one by one: removing the page''s stamp keeps Matro''s');
 end $$;
 
--- a film with only completed_at keeps that date; remove matches by instant, not by spelling
+-- a first watch is recorded once, whatever order the fields and the log are applied in
+update public.movies set watched = false, in_watchlist = true, times_watched = 0, completed_at = null, watch_dates = '[]'
+ where user_id = '00000000-0000-0000-0000-00000000000b';
+do $$
+declare idb uuid := (select id from public.movies where user_id = '00000000-0000-0000-0000-00000000000b');
+begin
+  perform tests.as_user('00000000-0000-0000-0000-00000000000b');
+  perform public.movie_save(idb, '{"watched": true, "in_watchlist": false, "times_watched": 1, "status": "Completed",
+                                   "completed_at": "2026-12-02T09:00:00.000Z"}',
+                            '{"watch_dates": {"add": ["2026-12-02T09:00:00.000Z"]}}', gen_random_uuid());
+end $$;
+do $$
+begin
+  assert (select watch_dates = '["2026-12-02T09:00:00.000Z"]' and completed_at = '2026-12-02T09:00:00Z' and watched
+            from public.movies where user_id = '00000000-0000-0000-0000-00000000000b'),
+         (select watch_dates::text from public.movies where user_id = '00000000-0000-0000-0000-00000000000b');
+end $$;
 update public.movies set watched = true, times_watched = 1, completed_at = '2019-01-01T00:00:00Z', watch_dates = '[]'
  where user_id = '00000000-0000-0000-0000-00000000000b';
 do $$
 declare idb uuid := (select id from public.movies where user_id = '00000000-0000-0000-0000-00000000000b');
 begin
   perform tests.as_user('00000000-0000-0000-0000-00000000000b');
-  perform public.movie_patch_json(idb, '{"watch_dates": {"add": ["2026-12-02T09:00:00.000Z", "2026-12-02T10:00:00.000Z"]}}');
-  perform public.movie_patch_json(idb, '{"watch_dates": {"remove": ["2026-12-02T11:00:00+01:00"]}}');
+  perform public.movie_save(idb, '{"times_watched": 2, "completed_at": "2026-12-02T09:00:00.000Z"}',
+                            '{"watch_dates": {"add": ["2026-12-02T09:00:00.000Z", "2026-12-02T10:00:00.000Z"]}}', gen_random_uuid());
+  perform public.movie_save(idb, '{}', '{"watch_dates": {"remove": ["2026-12-02T11:00:00+01:00"]}}', gen_random_uuid());
 end $$;
 do $$
 begin
-  assert (select watch_dates from public.movies where user_id = '00000000-0000-0000-0000-00000000000b')
-       = '["2019-01-01T00:00:00.000Z", "2026-12-02T09:00:00.000Z"]',
-         (select watch_dates::text from public.movies where user_id = '00000000-0000-0000-0000-00000000000b');
-  perform tests.ok('watch_dates add/remove: completed_at-only date kept, removal by instant');
+  assert (select watch_dates = '["2019-01-01T00:00:00.000Z", "2026-12-02T09:00:00.000Z"]' and completed_at = '2026-12-02T09:00:00Z'
+            from public.movies where user_id = '00000000-0000-0000-0000-00000000000b'),
+         (select watch_dates::text || completed_at from public.movies where user_id = '00000000-0000-0000-0000-00000000000b');
+  perform tests.ok('film log: a first watch is stored once; a completed_at-only date is kept; completed_at follows the merged log');
 end $$;
+
+-- a series: totals, finish and the mirror come from the merged log (round 3: 2, 5)
+insert into public.movies (user_id, tmdb_id, type, title, number_of_episodes, episode_watch_dates, episodes_watched, added_at) values
+  ('00000000-0000-0000-0000-00000000000a', 1410, 'tv', 'Two Parter', 2, '{"s1e1": ["2026-11-01T10:00:00.000Z"]}', '{}', now() - interval '30 days'),
+  ('00000000-0000-0000-0000-00000000000a', 1411, 'tv', 'Legacy Keys', 3,
+   '{"s01e01": ["2026-11-01T10:00:00.000Z"], "s1e1": ["2026-11-02T10:00:00.000Z"]}', '{}', now() - interval '30 days');
+do $$
+begin
+  perform tests.as_user('00000000-0000-0000-0000-00000000000a');
+  perform public.movie_save((select id from public.movies where tmdb_id = 1410), '{}',
+                            '{"episodes": {"s1e2": {"add": ["2026-11-03T10:00:00.000Z"]}}}', gen_random_uuid());
+  begin
+    perform public.movie_save((select id from public.movies where tmdb_id = 1410), '{}',
+                              '{"episodes": {"s01e02": {"add": ["2026-11-03T10:00:00.000Z"]}}}', gen_random_uuid());
+    raise exception 'no error';
+  exception when others then assert sqlerrm = 'invalid_input', sqlerrm; end;
+end $$;
+do $$
+begin
+  set local role anon;
+  perform public.link_push_watch(tests.get('tokenA'),
+    '[{"event_id": "e70", "tmdb_id": 1411, "type": "tv", "season": 1, "episode": 2, "watched_at": "2026-11-04T10:00:00Z"}]');
+end $$;
+do $$
+begin
+  assert (select watched and status = 'Completed' and times_watched = 1 and completed_at = '2026-11-03T10:00:00Z'
+             and episodes_watched = '{"s1e1": true, "s1e2": true}'
+            from public.movies where tmdb_id = 1410),
+         (select row_to_json(m)::text from public.movies m where tmdb_id = 1410);
+  assert (select not watched from public.movies where tmdb_id = 1411); -- s01e01 + s1e1 are one episode: 2 of 3
+  perform tests.ok('series: finish, total and mirror derived from the merged log; s01e01/s1e1 count once; only sNeM keys written');
+end $$;
+delete from public.movies where tmdb_id in (1410, 1411);
 
 do $$
 declare
@@ -972,21 +1033,92 @@ declare
 begin
   perform tests.as_user('00000000-0000-0000-0000-00000000000a');
   foreach bad in array array[
-    '{"notes": {}}', '{"ratings": {"set": {"plot": 3}}}', '{"ratings": {"set": {"overall": 6}}}',
-    '{"ratings": {"seasons": {"x": {"overall": 3}}}}', '{"episode_watch_dates": {"e1": ["2026-12-02T10:00:00Z"]}}',
-    '{"episode_watch_dates": {"s1e1": ["now"]}}', '{"episodes_watched": {"s1e1": false}}', '{"watch_dates": {"add": ["2026-13-45T10:00:00Z"]}}', '{"watch_dates": {"remove": [1700000000000]}}',
-    '[]']
+    '{"ratings": {"set": {"plot": 3}}}', '{"ratings": {"set": {"overall": 6}}}', '{"ratings": {"seasons": {"x": {"overall": 3}}}}',
+    '{"episodes": {"e1": {"add": ["2026-12-02T10:00:00Z"]}}}', '{"episodes": {"s1e1": {"add": ["now"]}}}',
+    '{"episodes": {"s1e1": ["2026-12-02T10:00:00Z"]}}', '{"episodes_watched": {"s1e1": false}}',
+    '{"watch_dates": {"add": ["2026-13-45T10:00:00Z"]}}', '{"notes": {}}', '[]']
   loop
-    begin perform public.movie_patch_json(ida, bad::jsonb); raise exception 'no error: %', bad;
+    begin perform public.movie_save(ida, '{}', bad::jsonb, gen_random_uuid()); raise exception 'no error: %', bad;
     exception when others then assert sqlerrm = 'invalid_input', sqlerrm || ' ' || bad; end;
   end loop;
-  begin perform public.movie_patch_json(idb, '{"episodes_watched": {"s1e1": true}}'); raise exception 'no error';
+  foreach bad in array array['{"user_id": "00000000-0000-0000-0000-00000000000b"}', '{"id": "x"}', '{"times_watched": "lots"}',
+                             '{"undated_watches": -1}']
+  loop
+    begin perform public.movie_save(ida, bad::jsonb, '{}', gen_random_uuid()); raise exception 'no error: %', bad;
+    exception when others then assert sqlerrm = 'invalid_input', sqlerrm || ' ' || bad; end;
+  end loop;
+  begin perform public.movie_save(idb, '{"notes": "mine now"}', '{}', gen_random_uuid()); raise exception 'no error';
   exception when others then assert sqlerrm = 'not_found', sqlerrm; end;
   reset role;
   set local role anon;
-  begin perform public.movie_patch_json(ida, '{}'); raise exception 'no error';
+  begin perform public.movie_save(ida, '{}', '{}', gen_random_uuid()); raise exception 'no error';
   exception when insufficient_privilege then null; end;
-  perform tests.ok('movie_patch_json validates, acts only on the caller''s own rows, and is not open to anon');
+  perform tests.ok('movie_save validates fields and ops, acts only on the caller''s own rows, and is not open to anon');
+end $$;
+
+-- round 3: 4 - a push that only moves the rating clock still shows up in the next pull
+do $$
+declare r jsonb;
+begin
+  set local role anon;
+  perform tests.put('cursor4', public.link_pull(tests.get('tokenA'), null) ->> 'cursor');
+end $$;
+do $$
+declare r jsonb;
+begin
+  set local role anon;
+  assert public.link_push_rating(tests.get('tokenA'), 1399, 'tv', 3, '{"overall": 4}', now()) = '{"status": "applied"}';
+  r := public.link_pull(tests.get('tokenA'), tests.get('cursor4'));
+  assert r -> 'items' @> '[{"tmdb_id": 1399}]', r::text;
+  perform tests.ok('a same-score push moves the clock and marks the title changed');
+end $$;
+
+-- round 3: 6 - the canonical row is chosen and locked in one step; if it vanishes, the next one is used
+insert into public.movies (user_id, tmdb_id, type, title, notes, added_at) values
+  ('00000000-0000-0000-0000-00000000000a', 560, 'movie', 'Twice', 'c560', now() - interval '20 days'),
+  ('00000000-0000-0000-0000-00000000000a', 560, 'movie', 'Twice', 'd560', now() - interval '10 days');
+select extensions.dblink_connect('w1', format('host=%s dbname=postgres user=postgres password=test', :'linkhost'));
+select extensions.dblink_connect('w2', format('host=%s dbname=postgres user=postgres password=test', :'linkhost'));
+select extensions.dblink_exec('w1', 'begin');
+select extensions.dblink_exec('w1', $q$delete from public.movies where notes = 'c560'$q$);
+select extensions.dblink_send_query('w2', format(
+  $q$select public.link_push_watch(%L, '[{"event_id": "e80", "tmdb_id": 560, "type": "movie", "watched_at": "2026-12-02T10:00:00Z"}]')::text$q$,
+  tests.get('tokenA')));
+select pg_sleep(0.5);
+do $$ begin assert extensions.dblink_is_busy('w2') = 1, 'push should wait on the canonical row'; end $$;
+select extensions.dblink_exec('w1', 'commit');
+select * from extensions.dblink_get_result('w2', false) as t(r text) \gset push560_
+select * from extensions.dblink_get_result('w2', false) as t(r text); -- drain
+select extensions.dblink_disconnect('w1');
+select extensions.dblink_disconnect('w2');
+select :'push560_r'::jsonb -> 'applied' = '["e80"]' as push560_ok \gset
+\if :push560_ok
+\else
+  do $$ begin raise exception 'push to a vanished canonical row did not move on to the next row'; end $$;
+\endif
+do $$
+begin
+  assert (select watched from public.movies where notes = 'd560');
+  perform tests.ok('push locks the canonical row in one step and retries when it vanished meanwhile');
+end $$;
+delete from public.movies where tmdb_id = 560;
+
+-- round 3: 7 - stamps Mnemo's reader (Date.parse) keeps are exactly the ones SQL keeps
+do $$
+declare c record;
+begin
+  for c in select * from (values
+    ('2026-12-01T10:00:00.000Z', true), ('2026-12-01T10:00:00Z', true), ('2026-12-01T10:00:00+01:00', true),
+    ('2026-12-01T10:00:00.123456+00:00', true), ('2026-12-01T10:00:00', true), ('2026-12-01 10:00:00+00', true),
+    ('2026-12-01 10:00:00+00:00', true), ('2026-12-01', true), ('Tue, 01 Dec 2026 10:00:00 GMT', true),
+    ('December 1, 2026', true), ('12/01/2026', true), ('2026', true), ('2026-02-30', true),
+    ('now', false), ('today', false), ('epoch', false), ('infinity', false), ('', false), ('garbage', false),
+    ('2026-13-45T10:00:00Z', false), ('1700000000000', false), ('2026-12-01T25:00:00Z', false)) t(s, keep)
+  loop
+    assert (private.app_link_try_ts(c.s) is not null) = c.keep, format('%L: expected keep=%s', c.s, c.keep);
+  end loop;
+  assert private.app_link_try_ts('2026-02-30') = '2026-03-02T00:00:00Z' and private.app_link_try_ts('2026') = '2026-01-01T00:00:00Z';
+  perform tests.ok('legacy stamp parity with lib/dateParity.test.ts (same cases, same keep/drop)');
 end $$;
 
 -- ------------------------------------------------------------ scopes, revoke
