@@ -46,9 +46,9 @@ insert into public.movies (user_id, tmdb_id, type, title, ratings, watched, time
   ('00000000-0000-0000-0000-00000000000a', 1399, 'tv', 'Game of Thrones',
    '{"overall": 0, "seasons": {"1": {"story": 4, "overall": 4}, "2": 4.5}}', false, 0, null, '[]', null, '{}', '{}', null, now() - interval '30 days'),
   ('00000000-0000-0000-0000-00000000000a', 1400, 'tv', 'Short Show', '{}', false, 0, null, '[]', 3,
-   '{"s1e1": 1700000000000, "s1e3": "2026-01-01T00:00:00.000Z"}', '{"s1e1": true}', null, now() - interval '30 days'),
+   '{"s1e1": 1700000000000, "s1e3": "2026-01-01T00:00:00.000Z", "s1e4": "today"}', '{"s1e1": true}', null, now() - interval '30 days'),
   ('00000000-0000-0000-0000-00000000000a', 100, 'movie', 'Legacy Film', '{}', true, 1, '2020-05-01T12:00:00Z', '[]', null, '{}', '{}', null, now() - interval '30 days'),
-  ('00000000-0000-0000-0000-00000000000a', 101, 'movie', 'Epoch Film', '{}', true, 1, null, '[1700000000000]', null, '{}', '{}', null, now() - interval '30 days'),
+  ('00000000-0000-0000-0000-00000000000a', 101, 'movie', 'Epoch Film', '{}', true, 1, null, '[1700000000000, "now"]', null, '{}', '{}', null, now() - interval '30 days'),
   ('00000000-0000-0000-0000-00000000000a', 550, 'movie', 'Fight Club', '{}', false, 0, null, '[]', null, '{}', '{}', 'canonical', now() - interval '20 days'),
   ('00000000-0000-0000-0000-00000000000a', 550, 'movie', 'Fight Club', '{}', false, 0, null, '[]', null, '{}', '{}', 'duplicate', now() - interval '1 day'),
   ('00000000-0000-0000-0000-00000000000b', 603, 'movie', 'The Matrix', '{}', false, 0, null, '[]', null, '{}', '{}', null, now() - interval '30 days');
@@ -59,7 +59,7 @@ do $$
 declare t text;
 begin
   foreach t in array array['public.app_links', 'public.app_link_codes', 'public.app_link_library', 'public.app_link_events',
-                           'private.movie_sync', 'private.rating_clock', 'private.app_link_approve_failures'] loop
+                           'private.title_sync', 'private.rating_clock', 'private.app_link_approve_failures', 'private.app_link_budget'] loop
     assert not has_table_privilege('anon', t, 'SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER'), 'anon ' || t;
     assert not has_table_privilege('authenticated', t, 'INSERT,DELETE,TRUNCATE,REFERENCES,TRIGGER'), 'authenticated ' || t;
   end loop;
@@ -209,7 +209,8 @@ begin
   assert tests.soft(public.link_approve(tests.get('code2')), 'code_expired');
   assert tests.soft(public.link_approve(tests.get('code4')), 'code_expired');
   assert tests.soft(public.link_preview(tests.get('code2')), 'code_expired');
-  perform tests.ok('expired code: no link made, approve/preview say code_expired');
+  assert tests.soft(public.link_preview(tests.get('code4')), 'code_expired'); -- approved, then expired
+  perform tests.ok('expired code (approved or not): no link made, approve/preview say code_expired');
 end $$;
 
 -- B links too (for isolation tests)
@@ -230,7 +231,7 @@ begin
   assert length(tests.get('tokenB')) = 43;
 end $$;
 
--- ------------------------------------------------------------ abuse limits (finding 4)
+-- ------------------------------------------------------------ abuse limits (findings 4, re-review 5/6)
 
 do $$
 declare r jsonb;
@@ -240,6 +241,9 @@ begin
   for i in 1..10 loop perform public.link_start('matro', null, 'https://matro.example.com'); end loop;
   begin perform public.link_start('matro', null, 'https://matro.example.com'); raise exception 'no error';
   exception when others then assert sqlerrm = 'rate_limited', sqlerrm; end;
+  perform set_config('request.headers', '{"cf-connecting-ip": "203.0.113.10"}', true);
+  perform public.link_start('matro', null, 'https://matro.example.com');
+  -- x-forwarded-for alone is client-controlled and ignored
   perform set_config('request.headers', '{"x-forwarded-for": "198.51.100.7, 10.0.0.1"}', true);
   r := public.link_start('matro', null, 'https://matro.example.com');
   perform tests.put('code5', r ->> 'code');
@@ -247,22 +251,21 @@ end $$;
 do $$
 begin
   assert (select count(*) from public.app_link_codes where requester_ip = '203.0.113.9') = 10;
-  assert (select requester_ip from public.app_link_codes where code = replace(tests.get('code5'), '-', '')) = '198.51.100.7';
-  perform tests.ok('10 pending codes per IP (cf-connecting-ip, then first x-forwarded-for)');
+  assert (select n from private.app_link_budget where key = 'ip:203.0.113.9') = 10; -- the refused 11th was rolled back
+  assert (select requester_ip from public.app_link_codes where code = replace(tests.get('code5'), '-', '')) is null;
+  assert not exists (select 1 from private.app_link_budget where key like '%198.51.100.7%');
+  perform tests.ok('10 codes per cf-connecting-ip per 10 min; x-forwarded-for is not trusted');
 end $$;
 
-insert into public.app_link_codes (code, app, server_url, secret_hash, expires_at)
-select 'FAKE' || g, 'matro', 'https://x.example.com', 'x', now() + interval '5 minutes' from generate_series(1, 500) g;
+update private.app_link_budget set n = 500 where key = 'global';
 do $$
 begin
   set local role anon;
   begin perform public.link_start('matro', null, 'https://matro.example.com'); raise exception 'no error';
   exception when others then assert sqlerrm = 'rate_limited', sqlerrm; end;
-  perform tests.ok('500 pending codes globally');
+  perform tests.ok('500 codes in all per 10 min');
 end $$;
-delete from public.app_link_codes where code like 'FAKE%';
-insert into public.app_link_codes (code, app, server_url, secret_hash, expires_at)
-values ('OLDCODE1', 'matro', 'https://x.example.com', 'x', now() - interval '2 days');
+update private.app_link_budget set window_start = now() - interval '11 minutes' where key = 'global';
 do $$
 begin
   set local role anon;
@@ -270,10 +273,45 @@ begin
 end $$;
 do $$
 begin
+  assert (select n from private.app_link_budget where key = 'global') = 1;
+  perform tests.ok('a budget window resets after 10 minutes');
+end $$;
+
+-- two sessions racing for the last code of an IP budget: the second waits and is refused
+update private.app_link_budget set n = 9, window_start = now() where key = 'ip:203.0.113.9';
+select extensions.dblink_connect('w1', format('host=%s dbname=postgres user=postgres password=test', :'linkhost'));
+select extensions.dblink_connect('w2', format('host=%s dbname=postgres user=postgres password=test', :'linkhost'));
+select extensions.dblink_exec('w1', 'begin');
+select * from extensions.dblink('w1', $q$select set_config('request.headers', '{"cf-connecting-ip": "203.0.113.9"}', false)::text$q$) as t(x text);
+select * from extensions.dblink('w2', $q$select set_config('request.headers', '{"cf-connecting-ip": "203.0.113.9"}', false)::text$q$) as t(x text);
+select * from extensions.dblink('w1', $q$select public.link_start('matro', null, 'https://matro.example.com')::text$q$) as t(r text);
+select extensions.dblink_send_query('w2', $q$select public.link_start('matro', null, 'https://matro.example.com')::text$q$);
+select pg_sleep(0.5);
+do $$ begin assert extensions.dblink_is_busy('w2') = 1, 'second link_start should wait on the budget row'; end $$;
+select extensions.dblink_exec('w1', 'commit');
+select * from extensions.dblink_get_result('w2', false) as t(r text);
+do $$
+begin
+  assert extensions.dblink_error_message('w2') like '%rate_limited%', extensions.dblink_error_message('w2');
+  assert (select n from private.app_link_budget where key = 'ip:203.0.113.9') = 10;
+  perform tests.ok('concurrent link_start calls share one atomic budget');
+end $$;
+select * from extensions.dblink_get_result('w2', false) as t(r text); -- drain
+
+insert into public.app_link_codes (code, app, server_url, secret_hash, expires_at)
+values ('OLDCODE1', 'matro', 'https://x.example.com', 'x', now() - interval '2 days');
+insert into private.app_link_approve_failures values ('00000000-0000-0000-0000-0000000000ff', now() - interval '2 days', 3);
+insert into private.app_link_budget values ('ip:192.0.2.1', now() - interval '2 days', 4);
+select private.app_link_sweep(100);
+do $$
+begin
   assert not exists (select 1 from public.app_link_codes where code = 'OLDCODE1');
-  assert exists (select 1 from cron.job where jobname = 'app-link-sweep' and schedule = '*/15 * * * *');
+  assert not exists (select 1 from private.app_link_approve_failures where user_id = '00000000-0000-0000-0000-0000000000ff');
+  assert not exists (select 1 from private.app_link_budget where key = 'ip:192.0.2.1');
+  assert exists (select 1 from public.app_link_codes where code = replace(tests.get('code5'), '-', ''));
+  assert (select command from cron.job where jobname = 'app-link-sweep') = 'select private.app_link_sweep(10000)';
   assert (select count(*) from cron.job where jobname = 'app-link-sweep') = 1; -- re-apply did not duplicate it
-  perform tests.ok('codes a day past expiry are swept (link_start + pg_cron job, scheduled once)');
+  perform tests.ok('sweep drops day-old codes and counters; pg_cron runs it (scheduled once), not the request path');
 end $$;
 
 do $$
@@ -300,6 +338,50 @@ begin
   perform tests.ok('the guess window expires after 15 minutes');
 end $$;
 
+-- the 10th and 11th failures racing: the counter row is locked first, so the 11th sees 10
+update private.app_link_approve_failures set failures = 9, window_start = now() where user_id = '00000000-0000-0000-0000-00000000000b';
+select extensions.dblink_exec('w1', 'begin');
+select * from extensions.dblink('w1', $q$select tests.as_user('00000000-0000-0000-0000-00000000000b')::text$q$) as t(x text);
+select extensions.dblink_exec('w2', 'begin');
+select * from extensions.dblink('w2', $q$select tests.as_user('00000000-0000-0000-0000-00000000000b')::text$q$) as t(x text);
+select * from extensions.dblink('w1', $q$select public.link_preview('ZZZZ-ZZZA')::text$q$) as t(r text);
+select extensions.dblink_send_query('w2', $q$select public.link_preview('ZZZZ-ZZZB')::text$q$);
+select pg_sleep(0.5);
+do $$ begin assert extensions.dblink_is_busy('w2') = 1, 'second attempt should wait on the counter row'; end $$;
+select extensions.dblink_exec('w1', 'commit');
+select * from extensions.dblink_get_result('w2', false) as t(r text) \gset race_
+select * from extensions.dblink_get_result('w2', false) as t(r text); -- drain
+select extensions.dblink_exec('w2', 'commit');
+do $$
+begin
+  assert (select failures from private.app_link_approve_failures where user_id = '00000000-0000-0000-0000-00000000000b') = 10;
+  perform tests.ok('concurrent approve/preview failures share one atomic budget');
+end $$;
+select :'race_r'::jsonb ->> 'message' = 'rate_limited' as race_refused \gset
+\if :race_refused
+\else
+  do $$ begin raise exception 'the racing 11th attempt was not refused'; end $$;
+\endif
+
+-- a wrong-secret claim does not wait behind a held code row
+select extensions.dblink_exec('w1', 'begin');
+select * from extensions.dblink('w1', format($q$select code from public.app_link_codes where code = %L for update$q$,
+                                              replace(tests.get('code5'), '-', ''))) as t(c text);
+select extensions.dblink_send_query('w2', format($q$select public.link_claim(%L, 'not-the-secret')::text$q$, tests.get('code5')));
+select pg_sleep(0.5);
+do $$ begin assert extensions.dblink_is_busy('w2') = 0, 'wrong-secret claim waited on the row lock'; end $$;
+select * from extensions.dblink_get_result('w2', false) as t(r text);
+do $$
+begin
+  assert extensions.dblink_error_message('w2') like '%invalid_code%', extensions.dblink_error_message('w2');
+  perform tests.ok('link_claim checks the secret before taking the row lock');
+end $$;
+select * from extensions.dblink_get_result('w2', false) as t(r text); -- drain
+select extensions.dblink_exec('w1', 'commit');
+select extensions.dblink_disconnect('w1');
+select extensions.dblink_disconnect('w2');
+update private.app_link_approve_failures set window_start = now() - interval '16 minutes';
+
 -- ------------------------------------------------------------ pull: shapes and legacy scores
 
 do $$
@@ -308,7 +390,7 @@ begin
   set local role anon;
   r := public.link_pull(tests.get('tokenA'), null);
   assert jsonb_array_length(r -> 'items') = 6, r::text;  -- 550 once
-  assert (select i from jsonb_array_elements(r -> 'items') i where i ->> 'tmdb_id' = '1399') - 'updated_at'
+  assert (select i from jsonb_array_elements(r -> 'items') i where i ->> 'tmdb_id' = '1399') - 'updated_at' - 'ratings_at' - 'season_ratings_at'
        = '{"type": "tv", "tmdb_id": 1399, "watched": false, "in_progress": false, "in_watchlist": true,
            "ratings": {"overall": null, "story": null, "acting": null, "ending": null, "enjoyment": null},
            "season_ratings": {"1": {"overall": 4, "story": 4, "acting": null, "ending": null, "enjoyment": null},
@@ -471,6 +553,37 @@ begin
   perform tests.ok('show rewatch: second full pass is times 2, re-dated, logged as updated');
 end $$;
 
+insert into public.movies (user_id, tmdb_id, type, title, number_of_episodes, season_episode_counts, episode_watch_dates, added_at) values
+  ('00000000-0000-0000-0000-00000000000a', 1401, 'tv', 'Out Of Order', 3, '{"1": 3}', '{}', now() - interval '30 days'),
+  ('00000000-0000-0000-0000-00000000000a', 1402, 'tv', 'Counted', 2, '{"1": 2}', '{"s1e1": ["2026-11-01T10:00:00.000Z"]}', now() - interval '30 days');
+do $$
+begin
+  set local role anon;
+  perform public.link_push_watch(tests.get('tokenA'), '[
+    {"event_id": "e40", "tmdb_id": 1401, "type": "tv", "season": 1, "episode": 3, "watched_at": "2026-12-03T10:00:00Z"},
+    {"event_id": "e41", "tmdb_id": 1401, "type": "tv", "season": 1, "episode": 1, "watched_at": "2026-12-01T10:00:00Z"},
+    {"event_id": "e42", "tmdb_id": 1401, "type": "tv", "season": 1, "episode": 2, "watched_at": "2026-12-02T10:00:00Z"},
+    {"event_id": "e50", "tmdb_id": 1402, "type": "tv", "season": 1, "episode": 9, "watched_at": "2026-12-02T10:00:00Z"}]');
+end $$;
+do $$
+begin
+  assert (select watched and completed_at = '2026-12-03T10:00:00Z' from public.movies where tmdb_id = 1401),
+         (select completed_at::text from public.movies where tmdb_id = 1401);
+  assert (select not watched and in_progress from public.movies where tmdb_id = 1402);
+end $$;
+do $$
+begin
+  set local role anon;
+  perform public.link_push_watch(tests.get('tokenA'),
+    '[{"event_id": "e51", "tmdb_id": 1402, "type": "tv", "season": 1, "episode": 2, "watched_at": "2026-12-02T11:00:00Z"}]');
+end $$;
+do $$
+begin
+  assert (select watched and completed_at = '2026-12-02T11:00:00Z' from public.movies where tmdb_id = 1402);
+  perform tests.ok('show finished out of order is dated by its last episode; ticks outside season_episode_counts do not finish it');
+end $$;
+delete from public.movies where tmdb_id in (1401, 1402);
+
 -- duplicates: the oldest row is the one a link uses (finding 10)
 do $$
 begin
@@ -613,6 +726,39 @@ begin
   perform tests.ok('pull returns whole ratings objects for the title and every rated season');
 end $$;
 
+do $$
+begin
+  set local role anon;
+  assert public.link_push_rating(tests.get('tokenA'), 1399, 'tv', 2, '{}', now()) = '{"status": "applied"}';
+end $$;
+do $$
+declare r jsonb; i jsonb;
+begin
+  set local role anon;
+  r := public.link_pull(tests.get('tokenA'), null);
+  i := (select x from jsonb_array_elements(r -> 'items') x where x ->> 'tmdb_id' = '1399');
+  assert not (i -> 'season_ratings' ? '2'), i::text;
+  assert (select array_agg(k order by k) from jsonb_object_keys(i -> 'season_ratings_at') k) = array['1', '2'], i::text;
+  assert (i ->> 'ratings_at')::timestamptz <= now() and (i -> 'season_ratings_at' ->> '2')::timestamptz between now() - interval '5 seconds' and now(), i::text;
+  assert (select x -> 'ratings_at' from jsonb_array_elements(r -> 'items') x where x ->> 'tmdb_id' = '101') = 'null';
+  perform tests.ok('pull carries ratings_at and season_ratings_at, including clocks of cleared scores');
+end $$;
+
+update private.rating_clock set rated_at = now() + interval '1 hour'
+ where season is null and movie_id = (select id from public.movies where tmdb_id = 603 and user_id = '00000000-0000-0000-0000-00000000000a');
+do $$
+begin
+  perform pg_sleep(0.3);
+  update public.movies set ratings = ratings || '{"overall": 2}'
+   where tmdb_id = 603 and user_id = '00000000-0000-0000-0000-00000000000a';
+  update public.movies set ratings = jsonb_set(ratings, '{seasons,1,story}', '1') where tmdb_id = 1399;
+  assert (select rated_at from private.rating_clock rc join public.movies m on m.id = rc.movie_id
+           where m.tmdb_id = 603 and m.user_id = '00000000-0000-0000-0000-00000000000a' and rc.season is null) > now() + interval '59 minutes';
+  assert (select rated_at from private.rating_clock rc join public.movies m on m.id = rc.movie_id
+           where m.tmdb_id = 1399 and rc.season = 1) >= now() + interval '0.3 seconds';
+  perform tests.ok('a Mnemo edit stamps the clock at the write (not at transaction start) and never moves it back');
+end $$;
+
 -- ------------------------------------------------------------ set_library
 
 do $$
@@ -683,6 +829,23 @@ begin
   r := public.link_pull(tests.get('tokenA'), tests.get('cursor2'));
   assert r -> 'items' @> '[{"tmdb_id": 100, "in_watchlist": false}]', r::text;
   perform tests.ok('an edit uncommitted during a pull is returned by the next pull (commit-safe cursor)');
+  perform tests.put('cursor3', r ->> 'cursor');
+  begin perform public.link_pull(tests.get('tokenA'), '99999999999999999999'); raise exception 'no error';
+  exception when others then assert sqlerrm = 'invalid_input', sqlerrm; end;
+  begin perform public.link_pull(tests.get('tokenA'), (pg_snapshot_xmax(pg_current_snapshot())::text::numeric + 1000)::text);
+    raise exception 'no error';
+  exception when others then assert sqlerrm = 'invalid_input', sqlerrm; end;
+  perform tests.ok('a cursor beyond 2^64 or from the future is invalid_input');
+end $$;
+
+delete from public.movies where notes = 'canonical';
+do $$
+declare r jsonb;
+begin
+  set local role anon;
+  r := public.link_pull(tests.get('tokenA'), tests.get('cursor3'));
+  assert r -> 'items' @> '[{"tmdb_id": 550, "watched": false}]', r::text;
+  perform tests.ok('deleting the oldest duplicate re-sends the title from the next-oldest row');
 end $$;
 
 -- ------------------------------------------------------------ isolation
@@ -735,6 +898,95 @@ begin
   begin perform public.link_start('matro', null, 'https://x.example.com'); raise exception 'no error';
   exception when insufficient_privilege then null; end;
   perform tests.ok('owner sees only own link/library rows, can touch only revoked_at, codes/events hidden');
+end $$;
+
+-- ------------------------------------------------------------ movie_patch_json (re-review 3)
+
+-- Matro adds a season 3 score and an episode watch while the title page is open
+do $$
+begin
+  set local role anon;
+  assert public.link_push_rating(tests.get('tokenA'), 1399, 'tv', 3, '{"overall": 4}', now()) = '{"status": "applied"}';
+  perform public.link_push_watch(tests.get('tokenA'),
+    '[{"event_id": "e60", "tmdb_id": 1399, "type": "tv", "season": 1, "episode": 7, "watched_at": "2026-12-02T12:00:00Z"}]');
+end $$;
+do $$
+declare id1399 uuid := (select id from public.movies where tmdb_id = 1399);
+begin
+  perform tests.as_user('00000000-0000-0000-0000-00000000000a');
+  assert public.movie_patch_json(id1399, '{
+    "ratings": {"seasons": {"1": {"overall": 2.5, "story": 3, "acting": 0, "ending": 0, "enjoyment": 0}}},
+    "episode_watch_dates": {"s1e5": ["2026-12-02T10:00:00.000Z"]},
+    "episodes_watched": {"s1e5": true}}') = '{"ok": true}';
+end $$;
+do $$
+declare m public.movies;
+begin
+  select * into m from public.movies where tmdb_id = 1399;
+  assert m.ratings -> 'seasons' -> '1' = '{"overall": 2.5, "story": 3, "acting": 0, "ending": 0, "enjoyment": 0}', m.ratings::text;
+  assert m.ratings -> 'seasons' -> '3' ->> 'overall' = '4' and m.ratings ->> 'overall' = '4.2', m.ratings::text;
+  assert m.episode_watch_dates ? 's1e7' and m.episode_watch_dates ? 's1e2'
+     and m.episode_watch_dates -> 's1e5' = '["2026-12-02T10:00:00.000Z"]', m.episode_watch_dates::text;
+  assert m.episodes_watched ? 's1e7' and m.episodes_watched ? 's1e5';
+  perform tests.ok('movie_patch_json merges one season and one episode into the row as it is now');
+end $$;
+do $$
+declare id1399 uuid := (select id from public.movies where tmdb_id = 1399);
+begin
+  perform tests.as_user('00000000-0000-0000-0000-00000000000a');
+  perform public.movie_patch_json(id1399, '{"episode_watch_dates": {"s1e5": null}, "episodes_watched": {"s1e5": null},
+                                            "ratings": {"set": {"overall": null}}}');
+end $$;
+do $$
+declare m public.movies;
+begin
+  select * into m from public.movies where tmdb_id = 1399;
+  assert not (m.episode_watch_dates ? 's1e5') and not (m.episodes_watched ? 's1e5') and m.episode_watch_dates ? 's1e7';
+  assert not (m.ratings ? 'overall') and m.ratings -> 'seasons' ? '3';
+  perform tests.ok('null removes an episode key or a rating field and leaves the rest');
+end $$;
+
+-- a film with only completed_at keeps that date; remove matches by instant, not by spelling
+update public.movies set watched = true, times_watched = 1, completed_at = '2019-01-01T00:00:00Z', watch_dates = '[]'
+ where user_id = '00000000-0000-0000-0000-00000000000b';
+do $$
+declare idb uuid := (select id from public.movies where user_id = '00000000-0000-0000-0000-00000000000b');
+begin
+  perform tests.as_user('00000000-0000-0000-0000-00000000000b');
+  perform public.movie_patch_json(idb, '{"watch_dates": {"add": ["2026-12-02T09:00:00.000Z", "2026-12-02T10:00:00.000Z"]}}');
+  perform public.movie_patch_json(idb, '{"watch_dates": {"remove": ["2026-12-02T11:00:00+01:00"]}}');
+end $$;
+do $$
+begin
+  assert (select watch_dates from public.movies where user_id = '00000000-0000-0000-0000-00000000000b')
+       = '["2019-01-01T00:00:00.000Z", "2026-12-02T09:00:00.000Z"]',
+         (select watch_dates::text from public.movies where user_id = '00000000-0000-0000-0000-00000000000b');
+  perform tests.ok('watch_dates add/remove: completed_at-only date kept, removal by instant');
+end $$;
+
+do $$
+declare
+  ida uuid := (select id from public.movies where tmdb_id = 1399);
+  idb uuid := (select id from public.movies where user_id = '00000000-0000-0000-0000-00000000000b');
+  bad text;
+begin
+  perform tests.as_user('00000000-0000-0000-0000-00000000000a');
+  foreach bad in array array[
+    '{"notes": {}}', '{"ratings": {"set": {"plot": 3}}}', '{"ratings": {"set": {"overall": 6}}}',
+    '{"ratings": {"seasons": {"x": {"overall": 3}}}}', '{"episode_watch_dates": {"e1": ["2026-12-02T10:00:00Z"]}}',
+    '{"episode_watch_dates": {"s1e1": ["now"]}}', '{"episodes_watched": {"s1e1": false}}', '{"watch_dates": {"add": ["2026-12-02"]}}',
+    '[]']
+  loop
+    begin perform public.movie_patch_json(ida, bad::jsonb); raise exception 'no error: %', bad;
+    exception when others then assert sqlerrm = 'invalid_input', sqlerrm || ' ' || bad; end;
+  end loop;
+  begin perform public.movie_patch_json(idb, '{"episodes_watched": {"s1e1": true}}'); raise exception 'no error';
+  exception when others then assert sqlerrm = 'not_found', sqlerrm; end;
+  reset role;
+  set local role anon;
+  begin perform public.movie_patch_json(ida, '{}'); raise exception 'no error';
+  exception when insufficient_privilege then null; end;
+  perform tests.ok('movie_patch_json validates, acts only on the caller''s own rows, and is not open to anon');
 end $$;
 
 -- ------------------------------------------------------------ scopes, revoke

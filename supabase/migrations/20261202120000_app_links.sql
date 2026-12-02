@@ -42,6 +42,14 @@ create table if not exists public.app_link_codes (
 revoke all on public.app_link_codes from public, anon, authenticated;
 alter table public.app_link_codes enable row level security;
 create index if not exists app_link_codes_expires_at_idx on public.app_link_codes (expires_at);
+do $$
+begin
+  if (select count(*) from information_schema.columns where table_schema = 'public' and table_name = 'app_link_codes'
+        and column_name in ('requester_ip', 'last_polled_at')) <> 2 then
+    raise exception 'public.app_link_codes exists without requester_ip/last_polled_at, so it predates this migration. '
+      'It only holds 10-minute pairing codes: drop it by hand and run this file again.';
+  end if;
+end $$;
 
 create table if not exists public.app_link_library (
   link_id uuid not null references public.app_links (id) on delete cascade,
@@ -61,15 +69,26 @@ create table if not exists public.app_link_events (
 revoke all on public.app_link_events from public, anon, authenticated;
 alter table public.app_link_events enable row level security;
 
--- Commit-safe change cursor for link_pull: the xid of the last transaction that changed a
--- field the link reads. Only those fields count, so metadata refreshes do not move it.
-create table if not exists private.movie_sync (
-  movie_id    uuid primary key references public.movies (id) on delete cascade,
-  user_id     uuid not null,
-  changed_xid xid8 not null
+-- Commit-safe change cursor for link_pull, per title key (not per row, so the next-oldest
+-- duplicate shows up when the canonical row is deleted or re-keyed): the xid of the last
+-- transaction that changed a field the link reads. Metadata refreshes do not move it.
+create table if not exists private.title_sync (
+  user_id     uuid not null references auth.users (id) on delete cascade,
+  tmdb_id     bigint not null,
+  type        public.media_type not null,
+  changed_xid xid8 not null,
+  primary key (user_id, tmdb_id, type)
 );
-revoke all on private.movie_sync from public, anon, authenticated;
-create index if not exists movie_sync_user_xid_idx on private.movie_sync (user_id, changed_xid);
+revoke all on private.title_sync from public, anon, authenticated;
+create index if not exists title_sync_user_xid_idx on private.title_sync (user_id, changed_xid);
+
+-- Issuance budgets for link_start ('global', 'ip:<addr>'), charged atomically per 10 minutes.
+create table if not exists private.app_link_budget (
+  key          text primary key,
+  window_start timestamptz not null,
+  n            integer not null
+);
+revoke all on private.app_link_budget from public, anon, authenticated;
 
 -- When each score (whole title: season null) last changed, from Mnemo or from a link.
 create table if not exists private.rating_clock (
@@ -160,10 +179,15 @@ returns text language sql stable set search_path = '' as $$
   select to_char(p_at at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')
 $$;
 
+-- A stamp Mnemo's readers would keep (Date.parse): Postgres-only inputs such as 'now',
+-- 'epoch' or 'infinity' have no four-digit year and are dropped, as Mnemo drops them.
 create or replace function private.app_link_try_ts(p_value text)
 returns timestamptz language plpgsql stable set search_path = '' as $$
+declare v timestamptz;
 begin
-  return p_value::timestamptz;
+  if p_value is null or p_value !~ '\d{4}' then return null; end if;
+  v := p_value::timestamptz;
+  return case when isfinite(v) then v end;
 exception when others then
   return null;
 end $$;
@@ -193,19 +217,39 @@ returns jsonb language sql stable set search_path = '' as $$
 $$;
 
 -- lib/episodes: watched keys (log ∪ ticked mirror) and the show's watch count (the minimum
--- per-episode count; 0 while any of number_of_episodes is unwatched).
-create or replace function private.app_link_show_counts(p_log jsonb, p_mirror jsonb, p_episodes integer,
-                                                        out watched_keys integer, out show_count integer)
+-- per-episode count; 0 while any of number_of_episodes is unwatched), plus when that pass
+-- ended: the latest of each episode's show_count-th stamp. When season_episode_counts is a
+-- {season: count} object (as cardInfo.nextEpisode reads it), only episodes that exist in it
+-- count; otherwise every key does, as in Mnemo.
+create or replace function private.app_link_show_counts(p_log jsonb, p_mirror jsonb, p_episodes integer, p_counts jsonb,
+                                                        out watched_keys integer, out show_count integer,
+                                                        out pass_end timestamptz)
 language sql stable set search_path = '' as $$
-  select count(*)::integer,
-         case when count(*) = 0 then 0
-              when coalesce(p_episodes, 0) > 0 and count(*) < p_episodes then 0
-              else min(c)::integer end
-    from (select k, greatest(coalesce(jsonb_array_length(p_log -> k), 0), 1) c
-            from (select jsonb_object_keys(p_log) k
-                  union
-                  select key from jsonb_each(case when jsonb_typeof(p_mirror) = 'object' then p_mirror else '{}'::jsonb end)
-                   where value = 'true'::jsonb) ks) x
+  with counts as (
+    select key::integer s, (value #>> '{}')::integer n
+      from jsonb_each(case when jsonb_typeof(p_counts) = 'object' then p_counts else '{}'::jsonb end)
+     where key ~ '^[0-9]{1,3}$' and jsonb_typeof(value) = 'number' and (value #>> '{}') ~ '^[0-9]{1,5}$'
+       and key::integer > 0 and (value #>> '{}')::integer > 0),
+  keys as (
+    select k, greatest(coalesce(jsonb_array_length(p_log -> k), 0), 1) c
+      from (select jsonb_object_keys(p_log) k
+            union
+            select key from jsonb_each(case when jsonb_typeof(p_mirror) = 'object' then p_mirror else '{}'::jsonb end)
+             where value = 'true'::jsonb) ks
+     where not exists (select 1 from counts)
+        or exists (select 1 from counts
+                    where k ~ '^s[0-9]{1,3}e[0-9]{1,5}$'
+                      and counts.s = substring(k from '^s([0-9]+)')::integer
+                      and substring(k from 'e([0-9]+)$')::integer between 1 and counts.n)),
+  agg as (
+    select count(*)::integer wk,
+           case when count(*) = 0 then 0
+                when coalesce(p_episodes, 0) > 0 and count(*) < p_episodes then 0
+                else min(c)::integer end sc
+      from keys)
+  select wk, sc,
+         case when sc > 0 then (select max(private.app_link_try_ts(p_log -> k ->> (sc - 1))) from keys) end
+    from agg
 $$;
 
 -- One ratings object in Mnemo's shape (types/movie.ts Ratings), whatever was stored: a legacy
@@ -244,32 +288,72 @@ begin
   return jsonb_build_object('code', 'P0001', 'message', p_kind, 'details', null, 'hint', null);
 end $$;
 
--- 10 failed approve/preview attempts per user per 15 minutes.
-create or replace function private.app_link_guess_blocked(p_uid uuid)
-returns boolean language sql stable security definer set search_path = '' as $$
-  select exists (select 1 from private.app_link_approve_failures
-                  where user_id = p_uid and failures >= 10 and window_start > now() - interval '15 minutes')
-$$;
+-- 10 failed approve/preview attempts per user per 15 minutes. guess_open locks the user's
+-- counter row (resetting a stale window) before the code is looked at, so concurrent
+-- attempts queue on it and each sees the charges of the ones before.
+create or replace function private.app_link_guess_open(p_uid uuid)
+returns boolean language plpgsql security definer set search_path = '' as $$
+declare v_failures integer;
+begin
+  insert into private.app_link_approve_failures (user_id, window_start, failures)
+  values (p_uid, now(), 0) on conflict (user_id) do nothing;
+  update private.app_link_approve_failures set
+    window_start = case when window_start <= now() - interval '15 minutes' then now() else window_start end,
+    failures     = case when window_start <= now() - interval '15 minutes' then 0 else failures end
+   where user_id = p_uid
+  returning failures into v_failures;
+  return v_failures < 10;
+end $$;
 
 create or replace function private.app_link_guess_failed(p_uid uuid, p_kind text)
 returns jsonb language plpgsql security definer set search_path = '' as $$
 begin
-  insert into private.app_link_approve_failures as f (user_id, window_start, failures)
-  values (p_uid, now(), 1)
-  on conflict (user_id) do update set
-    window_start = case when f.window_start > now() - interval '15 minutes' then f.window_start else now() end,
-    failures     = case when f.window_start > now() - interval '15 minutes' then f.failures + 1 else 1 end;
+  update private.app_link_approve_failures set failures = failures + 1 where user_id = p_uid;
   return private.app_link_soft_error(p_kind);
 end $$;
 
+-- One atomic charge against a link_start budget: false once p_limit codes went out in the
+-- current 10-minute window.
+create or replace function private.app_link_charge(p_key text, p_limit integer)
+returns boolean language plpgsql security definer set search_path = '' as $$
+begin
+  insert into private.app_link_budget (key, window_start, n) values (p_key, now(), 0) on conflict (key) do nothing;
+  update private.app_link_budget set
+    window_start = case when window_start <= now() - interval '10 minutes' then now() else window_start end,
+    n            = case when window_start <= now() - interval '10 minutes' then 1 else n + 1 end
+   where key = p_key and (window_start <= now() - interval '10 minutes' or n < p_limit);
+  return found;
+end $$;
+
+-- Expired codes and stale counters. pg_cron runs it every 15 minutes where it exists (live);
+-- without pg_cron link_start calls it with a small limit instead.
+create or replace function private.app_link_sweep(p_limit integer)
+returns void language sql security definer set search_path = '' as $$
+  delete from public.app_link_codes where code in (
+    select code from public.app_link_codes where expires_at < now() - interval '1 day' limit p_limit);
+  delete from private.app_link_approve_failures where user_id in (
+    select user_id from private.app_link_approve_failures where window_start < now() - interval '1 day' limit p_limit);
+  delete from private.app_link_budget where key in (
+    select key from private.app_link_budget where window_start < now() - interval '1 day' limit p_limit);
+$$;
+
 -- ---------------------------------------------------------------- triggers
 
+-- Touches the title key (old and new) of every row change the link can see, including
+-- deletes and re-keys, so the title's canonical row is re-sent whichever row that now is.
 create or replace function private.movies_sync_touch()
 returns trigger language plpgsql security definer set search_path = '' as $$
 begin
-  insert into private.movie_sync (movie_id, user_id, changed_xid)
-  values (new.id, new.user_id, pg_current_xact_id())
-  on conflict (movie_id) do update set user_id = excluded.user_id, changed_xid = excluded.changed_xid;
+  if tg_op in ('UPDATE', 'DELETE') and old.tmdb_id is not null then
+    insert into private.title_sync (user_id, tmdb_id, type, changed_xid)
+    values (old.user_id, old.tmdb_id, old.type, pg_current_xact_id())
+    on conflict (user_id, tmdb_id, type) do update set changed_xid = excluded.changed_xid;
+  end if;
+  if tg_op in ('INSERT', 'UPDATE') and new.tmdb_id is not null then
+    insert into private.title_sync (user_id, tmdb_id, type, changed_xid)
+    values (new.user_id, new.tmdb_id, new.type, pg_current_xact_id())
+    on conflict (user_id, tmdb_id, type) do update set changed_xid = excluded.changed_xid;
+  end if;
   return null;
 end $$;
 
@@ -277,32 +361,36 @@ create or replace trigger movies_sync_insert
   after insert on public.movies
   for each row execute function private.movies_sync_touch();
 create or replace trigger movies_sync_update
-  after update of user_id, tmdb_id, type, ratings, in_watchlist, in_progress, watched on public.movies
+  after update of user_id, tmdb_id, type, added_at, ratings, in_watchlist, in_progress, watched on public.movies
   for each row
-  when ((old.user_id, old.tmdb_id, old.type, old.ratings, old.in_watchlist, old.in_progress, old.watched)
-        is distinct from (new.user_id, new.tmdb_id, new.type, new.ratings, new.in_watchlist, new.in_progress, new.watched))
+  when ((old.user_id, old.tmdb_id, old.type, old.added_at, old.ratings, old.in_watchlist, old.in_progress, old.watched)
+        is distinct from (new.user_id, new.tmdb_id, new.type, new.added_at, new.ratings, new.in_watchlist, new.in_progress, new.watched))
   execute function private.movies_sync_touch();
+create or replace trigger movies_sync_delete
+  after delete on public.movies
+  for each row execute function private.movies_sync_touch();
 
--- Stamps rating_clock for every ratings object (title, or one season) that changed. A link push passes its own rated_at
--- through app_link.rated_at; edits made in Mnemo use the time of the write.
+-- Stamps rating_clock for every ratings object (title, or one season) that changed. A link
+-- push passes its own rated_at through app_link.rated_at; an edit made in Mnemo is stamped
+-- with the clock at the write (the row is locked by then), and a clock never moves back.
 create or replace function private.movies_rating_clock()
 returns trigger language plpgsql security definer set search_path = '' as $$
 declare
-  v_at  timestamptz := coalesce(nullif(current_setting('app_link.rated_at', true), '')::timestamptz, now());
+  v_at  timestamptz := coalesce(nullif(current_setting('app_link.rated_at', true), '')::timestamptz, clock_timestamp());
   v_old jsonb := case when tg_op = 'UPDATE' then old.ratings else '{}'::jsonb end;
 begin
   if private.app_link_rating(v_old) is distinct from private.app_link_rating(new.ratings) then
-    insert into private.rating_clock (movie_id, season, rated_at) values (new.id, null, v_at)
-    on conflict on constraint rating_clock_key do update set rated_at = excluded.rated_at;
+    insert into private.rating_clock as rc (movie_id, season, rated_at) values (new.id, null, v_at)
+    on conflict on constraint rating_clock_key do update set rated_at = greatest(rc.rated_at, excluded.rated_at);
   end if;
-  insert into private.rating_clock (movie_id, season, rated_at)
+  insert into private.rating_clock as rc (movie_id, season, rated_at)
   select new.id, k::integer, v_at
     from (select jsonb_object_keys(case when jsonb_typeof(v_old -> 'seasons') = 'object' then v_old -> 'seasons' else '{}'::jsonb end) k
           union
           select jsonb_object_keys(case when jsonb_typeof(new.ratings -> 'seasons') = 'object' then new.ratings -> 'seasons' else '{}'::jsonb end)) ks
    where k ~ '^[0-9]{1,3}$'
      and private.app_link_rating(v_old -> 'seasons' -> k) is distinct from private.app_link_rating(new.ratings -> 'seasons' -> k)
-  on conflict on constraint rating_clock_key do update set rated_at = excluded.rated_at;
+  on conflict on constraint rating_clock_key do update set rated_at = greatest(rc.rated_at, excluded.rated_at);
   return null;
 end $$;
 
@@ -314,20 +402,17 @@ create or replace trigger movies_rating_clock_update
   for each row when (old.ratings is distinct from new.ratings)
   execute function private.movies_rating_clock();
 
--- Ratings that predate the clock: Mnemo's rating_changed activity dates whole-title scores;
--- anything else is at least as old as its row's updated_at.
+-- Ratings that predate the clock, dated by the latest evidence there is: Mnemo's
+-- rating_changed activity for whole-title scores, and the row's own updated_at / added_at
+-- (a rating cannot be older than its row, nor newer than the last write that bumped it).
 insert into private.rating_clock (movie_id, season, rated_at)
-select a.movie_id, null, max(a.created_at)
-  from public.activity a join public.movies m on m.id = a.movie_id
- where a.type = 'rating_changed'
- group by a.movie_id
-on conflict on constraint rating_clock_key do nothing;
-insert into private.rating_clock (movie_id, season, rated_at)
-select m.id, null, m.updated_at from public.movies m
+select m.id, null, greatest(m.updated_at, m.added_at,
+                            (select max(a.created_at) from public.activity a where a.movie_id = m.id and a.type = 'rating_changed'))
+  from public.movies m
  where jsonb_strip_nulls(private.app_link_rating(m.ratings)) <> '{}'::jsonb
 on conflict on constraint rating_clock_key do nothing;
 insert into private.rating_clock (movie_id, season, rated_at)
-select m.id, s.key::integer, m.updated_at
+select m.id, s.key::integer, greatest(m.updated_at, m.added_at)
   from public.movies m, jsonb_each(case when jsonb_typeof(m.ratings -> 'seasons') = 'object' then m.ratings -> 'seasons' else '{}'::jsonb end) s
  where s.key ~ '^[0-9]{1,3}$' and jsonb_strip_nulls(private.app_link_rating(s.value)) <> '{}'::jsonb
 on conflict on constraint rating_clock_key do nothing;
@@ -373,18 +458,19 @@ begin
   exception when others then
     v_headers := null;
   end;
-  v_ip := left(nullif(trim(coalesce(v_headers ->> 'cf-connecting-ip',
-                                    split_part(v_headers ->> 'x-forwarded-for', ',', 1))), ''), 64);
+  -- Mnemo's API is only reachable through the Cloudflare tunnel, which sets cf-connecting-ip
+  -- to the real client and overwrites any copy the client sent; x-forwarded-for is not trusted.
+  v_ip := left(nullif(trim(v_headers ->> 'cf-connecting-ip'), ''), 64);
 
-  -- shortcut: count-then-insert can overshoot by a few under concurrent calls; fine for abuse caps.
-  if (select count(*) from public.app_link_codes where expires_at > now() and link_id is null) >= 500
-     or (v_ip is not null and (select count(*) from public.app_link_codes
-                                where expires_at > now() and link_id is null and requester_ip = v_ip) >= 10) then
+  -- Atomic budgets per 10 minutes (a refusal rolls its charges back): 10 codes per IP, 500 in all.
+  if (v_ip is not null and not private.app_link_charge('ip:' || v_ip, 10))
+     or not private.app_link_charge('global', 500) then
     raise exception 'rate_limited';
   end if;
 
-  -- Fallback sweep (indexed); pg_cron does the same every 15 minutes where it exists.
-  delete from public.app_link_codes where expires_at < now() - interval '1 day';
+  if not exists (select 1 from pg_catalog.pg_extension where extname = 'pg_cron') then
+    perform private.app_link_sweep(20);
+  end if;
 
   loop
     b := extensions.gen_random_bytes(8);
@@ -410,13 +496,16 @@ declare
   c     public.app_link_codes;
 begin
   if v_uid is null then raise exception 'not_authenticated'; end if;
-  if private.app_link_guess_blocked(v_uid) then return private.app_link_soft_error('rate_limited'); end if;
+  if not private.app_link_guess_open(v_uid) then return private.app_link_soft_error('rate_limited'); end if;
   select * into c from public.app_link_codes where code = private.app_link_code(p_code);
-  if c.code is null or c.link_id is not null or c.user_id is not null then
+  if c.code is null then
     return private.app_link_guess_failed(v_uid, 'invalid_code');
   end if;
-  if c.expires_at < clock_timestamp() then
+  if c.expires_at < clock_timestamp() then -- before the approved check: an old approved code says expired
     return private.app_link_guess_failed(v_uid, 'code_expired');
+  end if;
+  if c.link_id is not null or c.user_id is not null then
+    return private.app_link_guess_failed(v_uid, 'invalid_code');
   end if;
   return jsonb_build_object('app', c.app, 'label', c.label, 'server_url', c.server_url,
                             'scopes', private.app_link_scopes(c.app), 'expires_at', c.expires_at);
@@ -429,13 +518,16 @@ declare
   c     public.app_link_codes;
 begin
   if v_uid is null then raise exception 'not_authenticated'; end if;
-  if private.app_link_guess_blocked(v_uid) then return private.app_link_soft_error('rate_limited'); end if;
+  if not private.app_link_guess_open(v_uid) then return private.app_link_soft_error('rate_limited'); end if;
   select * into c from public.app_link_codes where code = private.app_link_code(p_code) for update;
-  if c.code is null or c.link_id is not null or (c.user_id is not null and c.user_id <> v_uid) then
+  if c.code is null then
     return private.app_link_guess_failed(v_uid, 'invalid_code');
   end if;
   if c.expires_at < clock_timestamp() then
     return private.app_link_guess_failed(v_uid, 'code_expired');
+  end if;
+  if c.link_id is not null or (c.user_id is not null and c.user_id <> v_uid) then
+    return private.app_link_guess_failed(v_uid, 'invalid_code');
   end if;
   if c.user_id is null then
     update public.app_link_codes set user_id = v_uid, approved_at = now() where code = c.code;
@@ -451,8 +543,14 @@ declare
   v_link  uuid;
   v_name  text;
 begin
-  select * into c from public.app_link_codes where code = private.app_link_code(p_code) for update;
+  -- The secret is checked before the row lock, so guessers cannot hold a real code's row;
+  -- everything is checked again under the lock.
+  select * into c from public.app_link_codes where code = private.app_link_code(p_code);
   if c.code is null or p_secret is null or c.secret_hash <> private.app_link_hash(p_secret) then
+    raise exception 'invalid_code';
+  end if;
+  select * into c from public.app_link_codes where code = c.code for update;
+  if c.code is null or c.secret_hash <> private.app_link_hash(p_secret) then
     raise exception 'invalid_code';
   end if;
   if c.link_id is not null then
@@ -505,7 +603,14 @@ declare
 begin
   if p_cursor is not null then
     if p_cursor !~ '^[0-9]{1,20}$' then raise exception 'invalid_input'; end if;
-    v_since := p_cursor::xid8;
+    begin
+      v_since := p_cursor::xid8;
+    exception when others then
+      raise exception 'invalid_input'; -- beyond 2^64
+    end;
+    if v_since > pg_snapshot_xmax(pg_current_snapshot()) then
+      raise exception 'invalid_input'; -- a cursor from the future was never issued here
+    end if;
   end if;
   -- Taken before the read: anything the read cannot see yet has an xid >= this xmin.
   v_cursor := pg_snapshot_xmin(pg_current_snapshot())::text;
@@ -515,6 +620,10 @@ begin
            'type', m.type,
            'ratings', private.app_link_rating(m.ratings),
            'season_ratings', private.app_link_season_ratings(m.ratings),
+           -- when each ratings object last changed (also when it was cleared); null = never
+           'ratings_at', (select rc.rated_at from private.rating_clock rc where rc.movie_id = m.id and rc.season is null),
+           'season_ratings_at', (select coalesce(jsonb_object_agg(rc.season::text, rc.rated_at), '{}'::jsonb)
+                                   from private.rating_clock rc where rc.movie_id = m.id and rc.season is not null),
            'in_watchlist', m.in_watchlist,
            'in_progress', m.in_progress,
            'watched', m.watched,
@@ -525,7 +634,8 @@ begin
            where mv.user_id = l.user_id and mv.tmdb_id is not null
            order by mv.tmdb_id, mv.type, mv.added_at, mv.id) m
    where v_since is null
-      or exists (select 1 from private.movie_sync s where s.movie_id = m.id and s.changed_xid >= v_since);
+      or exists (select 1 from private.title_sync s
+                  where s.user_id = l.user_id and s.tmdb_id = m.tmdb_id and s.type = m.type and s.changed_xid >= v_since);
 
   return jsonb_build_object('cursor', v_cursor, 'items', v_items);
 end $$;
@@ -636,13 +746,13 @@ begin
       v_key := 's' || v_season || 'e' || v_episode;
       v_log := private.app_link_episode_log(m.episode_watch_dates);
       v_mirror := case when jsonb_typeof(m.episodes_watched) = 'object' then m.episodes_watched else '{}'::jsonb end;
-      v_before := private.app_link_show_counts(v_log, v_mirror, m.number_of_episodes);
+      v_before := private.app_link_show_counts(v_log, v_mirror, m.number_of_episodes, m.season_episode_counts);
       v_undated := greatest(0, m.times_watched - v_before.show_count);
       v_log := v_log || jsonb_build_object(v_key,
         private.app_link_stamps(coalesce(v_log -> v_key, '[]'::jsonb) || to_jsonb(private.app_link_iso(v_at))));
       -- mergeEpisodeMirror: stored ticks plus every key the log has
       v_mirror := v_mirror || (select jsonb_object_agg(k, true) from jsonb_object_keys(v_log) k);
-      v_after := private.app_link_show_counts(v_log, v_mirror, m.number_of_episodes);
+      v_after := private.app_link_show_counts(v_log, v_mirror, m.number_of_episodes, m.season_episode_counts);
       v_done := coalesce(m.number_of_episodes, 0) > 0 and v_after.watched_keys >= m.number_of_episodes;
       v_watched := m.watched or v_done;
       v_undated := greatest(0, v_undated - greatest(0, v_after.show_count - v_before.show_count));
@@ -657,7 +767,7 @@ begin
         status        = case when v_done then 'Completed' when m.watched then status else 'Watching' end,
         times_watched = v_total,
         completed_at  = case when v_watched and v_total > v_before.show_count + greatest(0, m.times_watched - v_before.show_count)
-                             then v_at else completed_at end,
+                             then coalesce(v_after.pass_end, v_at) else completed_at end, -- when the pass ended
         updated_at    = now()
       where id = m.id;
       v_kind := case when v_done and not m.watched then 'completed'
@@ -790,15 +900,137 @@ begin
   return jsonb_build_object('count', v_count);
 end $$;
 
+-- ---------------------------------------------------------------- Mnemo's own edits
+
+-- The title form's JSON edits, merged into the row as it is now (under the row lock) instead
+-- of writing back whole objects the page loaded earlier, so a watch or rating that arrived
+-- from Matro meanwhile survives. Patch keys (each optional):
+--   ratings:             {set: {overall|story|acting|ending|enjoyment: number|null},
+--                         seasons: {"<n>": {…ratings object} | null}}
+--   episode_watch_dates: {"s1e2": [iso, …] | null}
+--   episodes_watched:    {"s1e2": true | null}
+--   watch_dates:         {add: [iso, …], remove: [iso, …]}   (one stamp removed per entry)
+-- null removes the key. Returns {ok: true}.
+create or replace function public.movie_patch_json(p_movie_id uuid, p_patch jsonb)
+returns jsonb language plpgsql security definer set search_path = '' as $$
+declare
+  iso_re constant text := '^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d{1,6})?)?(Z|[+-]\d{2}:?\d{2})$';
+  cats   constant text[] := array['overall', 'story', 'acting', 'ending', 'enjoyment'];
+  v_uid  uuid := auth.uid();
+  m      public.movies;
+  r      jsonb;
+  v_set  jsonb;
+  v_seas jsonb;
+  v_log  jsonb;
+  v_mir  jsonb;
+  v_dates jsonb;
+  e      record;
+  x      jsonb;
+  i      integer;
+begin
+  if v_uid is null then raise exception 'not_authenticated'; end if;
+  if p_movie_id is null or jsonb_typeof(p_patch) is distinct from 'object' or octet_length(p_patch::text) > 262144
+     or exists (select 1 from jsonb_object_keys(p_patch) k
+                 where k not in ('ratings', 'episode_watch_dates', 'episodes_watched', 'watch_dates')
+                    or jsonb_typeof(p_patch -> k) <> 'object') then
+    raise exception 'invalid_input';
+  end if;
+
+  -- validate everything before touching the row
+  if p_patch ? 'ratings' then
+    if exists (select 1 from jsonb_object_keys(p_patch -> 'ratings') k where k not in ('set', 'seasons'))
+       or coalesce(jsonb_typeof(p_patch -> 'ratings' -> 'set'), 'object') <> 'object'
+       or coalesce(jsonb_typeof(p_patch -> 'ratings' -> 'seasons'), 'object') <> 'object'
+       or exists (select 1 from jsonb_each(coalesce(p_patch -> 'ratings' -> 'set', '{}')) f
+                   where f.key <> all (cats) or jsonb_typeof(f.value) not in ('null', 'number')
+                      or (jsonb_typeof(f.value) = 'number' and (f.value #>> '{}')::numeric not between 0 and 5))
+       or exists (select 1 from jsonb_each(coalesce(p_patch -> 'ratings' -> 'seasons', '{}')) sn
+                   where sn.key !~ '^[0-9]{1,3}$' or jsonb_typeof(sn.value) not in ('null', 'object')
+                      or (jsonb_typeof(sn.value) = 'object' and exists (
+                            select 1 from jsonb_each(sn.value) f
+                             where f.key <> all (cats) or jsonb_typeof(f.value) <> 'number'
+                                or (f.value #>> '{}')::numeric not between 0 and 5))) then
+      raise exception 'invalid_input';
+    end if;
+  end if;
+  if exists (select 1 from jsonb_each(coalesce(p_patch -> 'episode_watch_dates', '{}')) f
+              where f.key !~ '^s[0-9]{1,3}e[0-9]{1,5}$' or jsonb_typeof(f.value) not in ('null', 'array')
+                 or (jsonb_typeof(f.value) = 'array' and exists (
+                       select 1 from jsonb_array_elements(f.value) v
+                        where jsonb_typeof(v) <> 'string' or (v #>> '{}') !~ iso_re)))
+     or exists (select 1 from jsonb_each(coalesce(p_patch -> 'episodes_watched', '{}')) f
+                 where f.key !~ '^s[0-9]{1,3}e[0-9]{1,5}$' or f.value not in ('true'::jsonb, 'null'::jsonb))
+     or exists (select 1 from jsonb_each(coalesce(p_patch -> 'watch_dates', '{}')) f
+                 where f.key not in ('add', 'remove') or jsonb_typeof(f.value) <> 'array'
+                    or exists (select 1 from jsonb_array_elements(f.value) v
+                                where jsonb_typeof(v) <> 'string' or (v #>> '{}') !~ iso_re)) then
+    raise exception 'invalid_input';
+  end if;
+
+  select * into m from public.movies where id = p_movie_id and user_id = v_uid for update;
+  if m.id is null then raise exception 'not_found'; end if;
+
+  if p_patch ? 'ratings' then
+    r := case when jsonb_typeof(m.ratings) = 'object' then m.ratings else '{}'::jsonb end;
+    v_set := coalesce(p_patch -> 'ratings' -> 'set', '{}');
+    r := (r - array(select key from jsonb_each(v_set) where jsonb_typeof(value) = 'null'))
+         || coalesce((select jsonb_object_agg(key, value) from jsonb_each(v_set) where jsonb_typeof(value) <> 'null'), '{}');
+    if p_patch -> 'ratings' ? 'seasons' then
+      v_seas := case when jsonb_typeof(r -> 'seasons') = 'object' then r -> 'seasons' else '{}'::jsonb end;
+      x := p_patch -> 'ratings' -> 'seasons';
+      v_seas := (v_seas - array(select key from jsonb_each(x) where jsonb_typeof(value) = 'null'))
+                || coalesce((select jsonb_object_agg(key, value) from jsonb_each(x) where jsonb_typeof(value) <> 'null'), '{}');
+      r := r || jsonb_build_object('seasons', v_seas);
+    end if;
+  end if;
+
+  if p_patch ? 'episode_watch_dates' then
+    v_log := private.app_link_episode_log(m.episode_watch_dates);
+    for e in select * from jsonb_each(p_patch -> 'episode_watch_dates') loop
+      v_log := v_log - e.key;
+      if jsonb_typeof(e.value) = 'array' and jsonb_array_length(private.app_link_stamps(e.value)) > 0 then
+        v_log := v_log || jsonb_build_object(e.key, private.app_link_stamps(e.value));
+      end if;
+    end loop;
+  end if;
+
+  if p_patch ? 'episodes_watched' then
+    v_mir := case when jsonb_typeof(m.episodes_watched) = 'object' then m.episodes_watched else '{}'::jsonb end;
+    for e in select * from jsonb_each(p_patch -> 'episodes_watched') loop
+      v_mir := case when e.value = 'true'::jsonb then v_mir || jsonb_build_object(e.key, true) else v_mir - e.key end;
+    end loop;
+  end if;
+
+  if p_patch ? 'watch_dates' then
+    -- lib/watchDates read rule first, so a completed_at-only film keeps its one date
+    v_dates := private.app_link_stamps(m.watch_dates);
+    if jsonb_array_length(v_dates) = 0 and m.completed_at is not null then
+      v_dates := jsonb_build_array(private.app_link_iso(m.completed_at));
+    end if;
+    for x in select * from jsonb_array_elements(coalesce(p_patch -> 'watch_dates' -> 'remove', '[]')) loop
+      select min(o - 1) into i from jsonb_array_elements(v_dates) with ordinality t(v, o)
+       where private.app_link_try_ts(v #>> '{}') = private.app_link_try_ts(x #>> '{}');
+      if i is not null then v_dates := v_dates - i; end if;
+    end loop;
+    v_dates := private.app_link_stamps(v_dates || coalesce(p_patch -> 'watch_dates' -> 'add', '[]'));
+  end if;
+
+  update public.movies set
+    ratings             = coalesce(r, ratings),
+    episode_watch_dates = coalesce(v_log, episode_watch_dates),
+    episodes_watched    = coalesce(v_mir, episodes_watched),
+    watch_dates         = coalesce(v_dates, watch_dates),
+    updated_at          = now()
+  where id = m.id;
+  return jsonb_build_object('ok', true);
+end $$;
+
 -- ---------------------------------------------------------------- cleanup
 
 do $$
 begin
   if exists (select 1 from pg_extension where extname = 'pg_cron') then
-    perform cron.schedule('app-link-sweep', '*/15 * * * *', $job$
-      delete from public.app_link_codes where expires_at < now() - interval '1 day';
-      delete from private.app_link_approve_failures where window_start < now() - interval '1 day';
-    $job$);
+    perform cron.schedule('app-link-sweep', '*/15 * * * *', 'select private.app_link_sweep(10000)');
   end if;
 end $$;
 
@@ -826,5 +1058,7 @@ grant execute on function public.link_push_rating(text, integer, text, integer, 
 grant execute on function public.link_set_library(text, jsonb) to anon;
 grant execute on function public.link_preview(text) to authenticated;
 grant execute on function public.link_approve(text) to authenticated;
+revoke all on function public.movie_patch_json(uuid, jsonb) from public, anon, authenticated;
+grant execute on function public.movie_patch_json(uuid, jsonb) to authenticated;
 
 commit;

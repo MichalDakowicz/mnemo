@@ -24,5 +24,13 @@ for i in 1 2; do  # twice: idempotency
   echo "APPLY$i OK"
 done
 if out=$(psql -U postgres -v linkhost="$(docker exec "$name" hostname -i | cut -d" " -f1)" -f /t/tests/app_links.test.sql 2>&1); then rc=0; else rc=$?; fi
-echo "$out" | grep -v -e dblink -e '^-*$' -e '^ OK$' -e '^(1 row)$' | sed 's/^psql:[^ ]* NOTICE:  //'
-exit $rc
+echo "$out" | grep -v -e dblink -e '^-*$' -e '^ OK$' -e '^(1 row)$' -e '^ *r *$' -e '^ *c *$' -e '^ *[{0-9A-Z]' -e '^ *$' -e '^(0 rows)$' -e '^ app_link_sweep' -e '^ pg_sleep' -e '^rate_limited$' -e '^invalid_code$' | sed 's/^psql:[^ ]* NOTICE:  //'
+[ "$rc" = 0 ] || exit "$rc"
+
+# A table left by an older draft must stop the migration with a clear message.
+psql -U postgres -c "alter table public.app_link_codes drop column requester_ip"
+if out=$(psql -U postgres -1 -f /t/migrations/20261202120000_app_links.sql 2>&1); then
+  echo "FAIL: migration ran over an app_link_codes without requester_ip"; exit 1
+fi
+echo "$out" | grep -q 'predates this migration' || { echo "$out"; echo "FAIL: unclear error"; exit 1; }
+echo "ok - migration refuses an app_link_codes that predates it, with a clear message"
