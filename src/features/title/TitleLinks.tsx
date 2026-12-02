@@ -1,6 +1,7 @@
 import { useSyncExternalStore } from 'react';
 import { createPortal } from 'react-dom';
 
+import '@/features/links/links.css';
 import { useMatroTitleLink } from '@/features/links/useMatroTitleLink';
 import type { MediaType } from '@/types/movie';
 

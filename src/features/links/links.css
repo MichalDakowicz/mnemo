@@ -1,11 +1,16 @@
-/* /link page and Settings → Linked apps. Tokens from global.css. */
+/* /link page, Settings → Linked apps and the title page's Matro mark. Tokens from global.css. */
 .link-page { max-width: 560px; margin: 0 auto; }
 .link-card { display: flex; flex-direction: column; gap: 14px; }
-.link-code { height: 52px; padding: 0 20px; border-radius: 999px; border: 1px solid var(--line-strong); background: #1a1a1cb3; font-size: 22px; letter-spacing: .12em; text-align: center; text-transform: uppercase; outline: none; }
-.link-code:focus { border-color: #ece9e473; }
-.link-code[aria-invalid=true] { border-color: #e3a58b66; }
+.link-code { height: 52px; padding: 0 20px; border-radius: 999px; border: 1px solid var(--line-strong); background: var(--input-fill); font-size: 22px; letter-spacing: .12em; text-align: center; text-transform: uppercase; outline: none; }
+.link-code:focus { border-color: var(--line-focus); }
+.link-code[aria-invalid=true] { border-color: var(--warn); }
+.link-ask { display: flex; flex-direction: column; gap: 12px; }
+.link-facts { display: grid; grid-template-columns: max-content 1fr; gap: 8px 16px; margin: 0; font-size: 13px; }
+.link-facts dt { color: var(--dim); }
+.link-facts dd { margin: 0; min-width: 0; overflow-wrap: anywhere; }
+.link-facts ul { margin: 0; padding-left: 18px; line-height: 1.6; }
 .link-big { margin: 0; font-size: 20px; font-weight: 600; letter-spacing: -.035em; }
 .link-note { margin: 0; font-size: 13px; line-height: 1.55; color: var(--muted); }
-.link-note strong { color: var(--text); font-weight: 500; }
 .link-error { margin: 0; font-size: 13px; line-height: 1.5; color: var(--warn); }
 .link-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.tl-matro { align-items: center; font-size: 12px; font-weight: 500; letter-spacing: -.01em; white-space: nowrap; }
