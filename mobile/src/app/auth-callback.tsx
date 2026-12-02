@@ -1,15 +1,24 @@
 import { Redirect } from 'expo-router';
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 
-import { takeLinkCode } from '@/features/auth/linkReturn';
+import { consumeOAuthSuccess, waitForOAuthExchange } from '@/features/auth/authActions';
+import { forgetLinkCode, takeLinkCode } from '@/features/auth/linkReturn';
 
-// Google sign-in returns to mnemo://auth-callback. The PKCE code is exchanged in features/auth/authActions
-// once the browser session closes; the router only has to land somewhere real instead of "unmatched route".
-// If the sign-in began from a Matro link, land back on it with the same (validated) code.
+/** Only an exchange that succeeded in this process can restore the saved link. */
 export default function AuthCallback() {
   const [to, setTo] = useState<string | null>(null);
+  const result = useRef<Promise<string | null> | null>(null);
   useEffect(() => {
-    void takeLinkCode().then((code) => setTo(code ? `/link?code=${encodeURIComponent(code)}` : '/'));
+    let active = true;
+    result.current ??= (async () => {
+      await waitForOAuthExchange();
+      const code = consumeOAuthSuccess() ? await takeLinkCode() : (await forgetLinkCode(), null);
+      return code;
+    })();
+    void result.current.then((code) => {
+      if (active) setTo(code ? `/link?code=${encodeURIComponent(code)}` : '/');
+    });
+    return () => { active = false; };
   }, []);
   return to ? <Redirect href={to} /> : null;
 }

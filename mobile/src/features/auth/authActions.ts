@@ -1,33 +1,63 @@
 import * as Linking from 'expo-linking';
 import * as WebBrowser from 'expo-web-browser';
 
+import { oauthCodeFromUrl } from '@/lib/deepLink';
+import { createOAuthExchanger } from '@/lib/oauthExchange';
 import { supabase } from '@/lib/supabase';
 
 import { forgetLinkCode, rememberLinkCode } from './linkReturn';
 
 WebBrowser.maybeCompleteAuthSession();
 
+const exchanger = createOAuthExchanger({
+  exchange: (code) => supabase.auth.exchangeCodeForSession(code),
+  onFailure: forgetLinkCode,
+});
+
+export const exchangeOAuthCode = exchanger.exchange;
+export const isOAuthExchangeInFlight = exchanger.isInFlight;
+export const waitForOAuthExchange = exchanger.waitForInFlight;
+export const consumeOAuthSuccess = exchanger.consumeSuccess;
+export const clearOAuthSuccess = exchanger.clearSuccess;
+
 /**
  * Google OAuth against Mnemo's Supabase project, in the system browser. Returns to
  * `mnemo://auth-callback` (add it to Supabase's redirect allowlist) with a PKCE code.
  */
 export async function signInWithGoogle() {
+  clearOAuthSuccess();
   await rememberLinkCode();
   const redirectTo = Linking.createURL('auth-callback');
   const { data, error } = await supabase.auth.signInWithOAuth({
     provider: 'google',
     options: { redirectTo, skipBrowserRedirect: true },
   });
-  if (error) throw error;
-  const result = await WebBrowser.openAuthSessionAsync(data.url, redirectTo);
-  if (result.type !== 'success') return;
-  const code = new URL(result.url).searchParams.get('code');
-  if (!code) throw new Error('Google sign-in did not return a code');
-  const { error: exchangeError } = await supabase.auth.exchangeCodeForSession(code);
-  if (exchangeError) throw exchangeError;
+  if (error) {
+    await forgetLinkCode();
+    throw error;
+  }
+  let result: WebBrowser.WebBrowserAuthSessionResult;
+  try {
+    result = await WebBrowser.openAuthSessionAsync(data.url, redirectTo);
+  } catch (err) {
+    await forgetLinkCode();
+    throw err;
+  }
+  if (result.type !== 'success') {
+    await forgetLinkCode();
+    return;
+  }
+  const code = oauthCodeFromUrl(result.url);
+  if (!code) {
+    await forgetLinkCode();
+    throw new Error('Google sign-in did not return a code');
+  }
+  const res = await exchangeOAuthCode(code);
+  if (!res.ok) throw res.error;
 }
 
 export async function signInWithEmail(email: string, password: string) {
+  clearOAuthSuccess();
   await forgetLinkCode(); // email sign-in stays on the same screen; nothing to carry over
   const { error } = await supabase.auth.signInWithPassword({ email, password });
   if (error) throw error;
@@ -35,6 +65,9 @@ export async function signInWithEmail(email: string, password: string) {
 
 /** Ends this device's session only; other devices stay signed in. */
 export async function signOut() {
+  clearOAuthSuccess();
+  await forgetLinkCode();
+  Linking.clearInitialURL?.();
   const { error } = await supabase.auth.signOut({ scope: 'local' });
   if (error) throw error;
 }

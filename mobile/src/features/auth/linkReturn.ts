@@ -1,20 +1,18 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import * as Linking from 'expo-linking';
 
-import { decodeLinkReturn, encodeLinkReturn, normalizeLinkCode } from '@/lib/appLink';
+import { decodeLinkReturn, encodeLinkReturn } from '@/lib/appLink';
+import { linkCodeFromUrl } from '@/lib/deepLink';
 
 const KEY = 'mnemo:link-code';
 
 /**
  * Google sign-in leaves the app (and Android may restart it on return). Before it starts, keep a validated
- * code from the current `mnemo://link?code=` URL for this attempt only; any other sign-in clears it.
+ * code from the current `mnemo://link?code=` URL (host or path form) for this attempt only; any other sign-in clears it.
  */
 export async function rememberLinkCode() {
   try {
-    const url = Linking.getLinkingURL();
-    const parsed = url ? Linking.parse(url) : null;
-    const raw = parsed?.path === 'link' ? parsed.queryParams?.code : null;
-    const code = typeof raw === 'string' ? normalizeLinkCode(raw) : null;
+    const code = linkCodeFromUrl(Linking.getLinkingURL());
     if (code) await AsyncStorage.setItem(KEY, encodeLinkReturn(code, Date.now()));
     else await AsyncStorage.removeItem(KEY);
   } catch {
