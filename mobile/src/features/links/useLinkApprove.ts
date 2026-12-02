@@ -82,12 +82,21 @@ export function useLinkApprove(urlCode: string | null) {
     void preview(code, ++tracker.current.seq);
   };
 
+  // A second tap in the same frame still sees phase 'preview'; this ref stops it sending a second approve.
+  const approving = useRef(false);
   const approve = async () => {
-    if (state.phase !== 'preview' || state.code !== code) return;
+    if (approving.current || state.phase !== 'preview' || state.code !== code) return;
     const { code: c, preview: shown } = state;
     const id = ++tracker.current.seq;
     setState({ phase: 'approving', code: c, preview: shown });
-    const { data, error } = await supabase.rpc('link_approve', { p_code: c });
+    approving.current = true;
+    let reply;
+    try {
+      reply = await supabase.rpc('link_approve', { p_code: c });
+    } finally {
+      approving.current = false;
+    }
+    const { data, error } = reply;
     if (id !== tracker.current.seq) return;
     if (error) {
       setState({ phase: 'error', kind: linkErrorKind(error) });

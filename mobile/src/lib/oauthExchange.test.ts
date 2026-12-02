@@ -67,3 +67,33 @@ describe('createOAuthExchanger', () => {
     expect(ex.consumeSuccess()).toBe(false);
   });
 });
+
+describe('createOAuthExchanger limits', () => {
+  it('fails a hung exchange after the timeout', async () => {
+    vi.useFakeTimers();
+    try {
+      const onFailure = vi.fn();
+      const ex = createOAuthExchanger({ exchange: () => new Promise(() => {}), onFailure, timeoutMs: 15_000 });
+      const result = ex.exchange('hung');
+      await vi.advanceTimersByTimeAsync(15_000);
+      const r = await result;
+      expect(r.ok).toBe(false);
+      expect(onFailure).toHaveBeenCalledTimes(1);
+      expect(ex.isInFlight('hung')).toBe(false);
+      expect(ex.consumeSuccess()).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('forgets a success after a minute', async () => {
+    let t = 1_000;
+    const ex = createOAuthExchanger({ exchange: async () => ({ error: null }), now: () => t });
+    await ex.exchange('a');
+    t += 61_000;
+    expect(ex.consumeSuccess()).toBe(false);
+    await ex.exchange('b');
+    t += 30_000;
+    expect(ex.consumeSuccess()).toBe(true);
+  });
+});

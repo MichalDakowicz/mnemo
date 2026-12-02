@@ -9,14 +9,14 @@ import { Text } from '@/components/ui/Text';
 import { colors } from '@/theme/colors';
 import { fonts } from '@/theme/fonts';
 
-import { signInWithEmail, signInWithGoogle } from './authActions';
+import { signInWithEmail, signInWithGoogle, takeOAuthError } from './authActions';
 
 // Not covered by the design artboards: built from the same tokens. See docs/DESIGN-GAPS.md.
 export function SignInScreen() {
   const insets = useSafeAreaInsets();
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(takeOAuthError);
   const [busy, setBusy] = useState(false);
 
   const run = async (fn: () => Promise<void>) => {

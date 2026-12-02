@@ -9,7 +9,7 @@ export type OAuthExchanger = {
   isInFlight: (code: string) => boolean;
   /** Waits for any currently running exchange to settle. */
   waitForInFlight: () => Promise<void>;
-  /** True once after a successful exchange (so a saved link code is restored only after success). */
+  /** True once, within a minute of a successful exchange (so a saved link code is restored only after success). */
   consumeSuccess: () => boolean;
   /** Clears the pending success flag (e.g. starting a fresh sign-in or signing out). */
   clearSuccess: () => void;
@@ -28,11 +28,16 @@ function toError(err: unknown): Error {
 export function createOAuthExchanger(deps: {
   exchange: ExchangeFn;
   onFailure?: () => void | Promise<void>;
+  /** A hung exchange fails after this long instead of holding the app (default 15 s). */
+  timeoutMs?: number;
+  now?: () => number;
 }): OAuthExchanger {
   const cache = new Map<string, Promise<OAuthExchangeResult>>();
   const inFlight = new Set<string>();
+  const timeoutMs = deps.timeoutMs ?? 15_000;
+  const now = deps.now ?? Date.now;
   let active: Promise<unknown> | null = null;
-  let succeeded = false;
+  let succeededAt: number | null = null;
 
   const notifyFailure = async () => {
     try {
@@ -44,16 +49,20 @@ export function createOAuthExchanger(deps: {
 
   const run = async (code: string): Promise<OAuthExchangeResult> => {
     try {
-      const { error } = await deps.exchange(code);
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const timeout = new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error('Sign-in took too long. Try again.')), timeoutMs);
+      });
+      const { error } = await Promise.race([deps.exchange(code), timeout]).finally(() => clearTimeout(timer));
       if (error) {
-        succeeded = false;
+        succeededAt = null;
         await notifyFailure();
         return { ok: false, error: toError(error) };
       }
-      succeeded = true;
+      succeededAt = now();
       return { ok: true };
     } catch (err) {
-      succeeded = false;
+      succeededAt = null;
       await notifyFailure();
       return { ok: false, error: toError(err) };
     } finally {
@@ -79,12 +88,12 @@ export function createOAuthExchanger(deps: {
       await active;
     },
     consumeSuccess: () => {
-      if (!succeeded) return false;
-      succeeded = false;
-      return true;
+      const fresh = succeededAt !== null && now() - succeededAt < 60_000;
+      succeededAt = null;
+      return fresh;
     },
     clearSuccess: () => {
-      succeeded = false;
+      succeededAt = null;
     },
   };
 }

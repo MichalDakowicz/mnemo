@@ -14,7 +14,27 @@ const exchanger = createOAuthExchanger({
   onFailure: forgetLinkCode,
 });
 
-export const exchangeOAuthCode = exchanger.exchange;
+// Set while a Google sign-in this app started may still come back: a mnemo://auth-callback
+// that arrives otherwise came from another app and is ignored (useOAuthCallback).
+let googlePendingUntil = 0;
+// The failure of a callback handled before the sign-in screen was showing, shown there once.
+let oauthError: string | null = null;
+
+export const isGoogleSignInPending = () => Date.now() < googlePendingUntil;
+export const rememberOAuthError = (message: string) => {
+  oauthError = message;
+};
+export const takeOAuthError = () => {
+  const message = oauthError;
+  oauthError = null;
+  return message;
+};
+
+export async function exchangeOAuthCode(code: string) {
+  const result = await exchanger.exchange(code);
+  if (result.ok) googlePendingUntil = 0;
+  return result;
+}
 export const isOAuthExchangeInFlight = exchanger.isInFlight;
 export const waitForOAuthExchange = exchanger.waitForInFlight;
 export const consumeOAuthSuccess = exchanger.consumeSuccess;
@@ -26,6 +46,7 @@ export const clearOAuthSuccess = exchanger.clearSuccess;
  */
 export async function signInWithGoogle() {
   clearOAuthSuccess();
+  googlePendingUntil = Date.now() + 10 * 60_000;
   await rememberLinkCode();
   const redirectTo = Linking.createURL('auth-callback');
   const { data, error } = await supabase.auth.signInWithOAuth({
@@ -58,6 +79,7 @@ export async function signInWithGoogle() {
 
 export async function signInWithEmail(email: string, password: string) {
   clearOAuthSuccess();
+  googlePendingUntil = 0;
   await forgetLinkCode(); // email sign-in stays on the same screen; nothing to carry over
   const { error } = await supabase.auth.signInWithPassword({ email, password });
   if (error) throw error;
@@ -66,8 +88,8 @@ export async function signInWithEmail(email: string, password: string) {
 /** Ends this device's session only; other devices stay signed in. */
 export async function signOut() {
   clearOAuthSuccess();
+  googlePendingUntil = 0;
   await forgetLinkCode();
-  Linking.clearInitialURL?.();
   const { error } = await supabase.auth.signOut({ scope: 'local' });
   if (error) throw error;
 }
