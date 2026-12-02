@@ -1,6 +1,8 @@
 import { describe, expect, it } from 'vitest';
 
 import {
+  decodeLinkReturn,
+  encodeLinkReturn,
   formatLinkCodeInput,
   linkDates,
   linkErrorKind,
@@ -8,7 +10,9 @@ import {
   matroAppUrl,
   matroWebUrl,
   normalizeLinkCode,
+  parseServerUrl,
   pickMatroLink,
+  scopeWords,
   type AppLink,
 } from './appLink';
 
@@ -52,6 +56,7 @@ describe('linkErrorKind', () => {
     expect(linkErrorKind({ message: 'invalid_code' })).toBe('invalid_code');
     expect(linkErrorKind(new Error('code_expired'))).toBe('code_expired');
     expect(linkErrorKind({ message: 'not_authenticated' })).toBe('not_authenticated');
+    expect(linkErrorKind({ message: 'rate_limited' })).toBe('rate_limited');
     expect(linkErrorKind(new TypeError('Failed to fetch'))).toBe('network');
     expect(linkErrorKind({ message: 'boom' })).toBe('unknown');
   });
@@ -62,10 +67,43 @@ describe('Matro URLs', () => {
     expect(matroWebUrl('https://matro.example.com/', 'movie', 603)).toBe('https://matro.example.com/#/title/movie/603');
     expect(matroAppUrl('tv', 1399)).toBe('matro://title/tv/1399');
   });
+  it('strips fragments, queries and trailing slashes', () => {
+    expect(matroWebUrl('https://matro.example.com:8443/app/?x=1#/old', 'tv', 5)).toBe('https://matro.example.com:8443/app/#/title/tv/5');
+  });
   it('refuses non-http servers', () => {
     expect(matroWebUrl('javascript:alert(1)', 'movie', 1)).toBeNull();
+    expect(matroWebUrl('https://user:pw@matro.example.com', 'movie', 1)).toBeNull();
+    expect(matroWebUrl('https://', 'movie', 1)).toBeNull();
+    expect(matroWebUrl('ftp://matro.example.com', 'movie', 1)).toBeNull();
     expect(matroWebUrl('', 'movie', 1)).toBeNull();
     expect(matroWebUrl(null, 'movie', 1)).toBeNull();
+  });
+});
+
+describe('parseServerUrl', () => {
+  it('returns the host to show and the base to open', () => {
+    expect(parseServerUrl(' http://192.168.1.5:3000 ')).toEqual({ base: 'http://192.168.1.5:3000', host: '192.168.1.5:3000' });
+    expect(parseServerUrl('not a url')).toBeNull();
+  });
+});
+
+describe('scopeWords', () => {
+  it('words known scopes and keeps unknown ones visible', () => {
+    expect(scopeWords(['read', 'write'])).toEqual(['Read your ratings and watchlist', 'Add ratings and watches to your titles']);
+    expect(scopeWords(['admin'])).toEqual(['Scope: admin']);
+  });
+});
+
+describe('link return', () => {
+  const now = 1_800_000_000_000;
+  it('round-trips a fresh code', () => {
+    expect(decodeLinkReturn(encodeLinkReturn('ABCD-2345', now), now + 60_000)).toBe('ABCD-2345');
+  });
+  it('drops stale, malformed or invalid values', () => {
+    expect(decodeLinkReturn(encodeLinkReturn('ABCD-2345', now), now + 16 * 60_000)).toBeNull();
+    expect(decodeLinkReturn(encodeLinkReturn('nope', now), now)).toBeNull();
+    expect(decodeLinkReturn('/link?code=ABCD-2345', now)).toBeNull();
+    expect(decodeLinkReturn(null, now)).toBeNull();
   });
 });
 

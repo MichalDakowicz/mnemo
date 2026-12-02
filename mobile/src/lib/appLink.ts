@@ -49,7 +49,7 @@ export function formatLinkCodeInput(raw: string): string {
   return c.length > 4 ? `${c.slice(0, 4)}-${c.slice(4)}` : c;
 }
 
-export type LinkErrorKind = 'invalid_code' | 'code_expired' | 'not_authenticated' | 'network' | 'unknown';
+export type LinkErrorKind = 'invalid_code' | 'code_expired' | 'not_authenticated' | 'rate_limited' | 'network' | 'unknown';
 
 function messageOf(error: unknown): string {
   if (error instanceof Error) return error.message;
@@ -63,6 +63,7 @@ export function linkErrorKind(error: unknown): LinkErrorKind {
   if (msg.includes('invalid_code')) return 'invalid_code';
   if (msg.includes('code_expired')) return 'code_expired';
   if (msg.includes('not_authenticated')) return 'not_authenticated';
+  if (msg.includes('rate_limited')) return 'rate_limited';
   if (/fetch|network|timeout|offline/i.test(msg)) return 'network';
   return 'unknown';
 }
@@ -71,21 +72,32 @@ export const LINK_ERROR_COPY: Record<LinkErrorKind, string> = {
   invalid_code: 'That code is not valid, or it has already been used. Check it in Matro and try again.',
   code_expired: 'That code has expired. Start the link again in Matro to get a new one.',
   not_authenticated: 'You are signed out. Sign in to Mnemo, then approve again.',
+  rate_limited: 'Too many tries. Wait a few minutes, then check the code again.',
   network: 'Could not reach Mnemo. Check your connection and try again.',
   unknown: 'Something went wrong. Try again in a moment.',
 };
 
-// server_url comes from whoever called link_start (anonymous), so only http(s) is ever opened.
-function httpBase(serverUrl: string | null | undefined): string | null {
-  const s = (serverUrl ?? '').trim();
-  if (!/^https?:\/\/[^\s/]+/i.test(s)) return null;
-  return s.replace(/\/+$/, '');
+export type ServerUrl = { /** `https://host[:port][/path]`, no credentials, query or fragment, no trailing slash. */ base: string; host: string };
+
+/**
+ * server_url comes from whoever called link_start (anonymous), so it is parsed, never string-matched:
+ * http(s) only, a real host, no credentials. Everything shown or opened is built from the parse.
+ */
+export function parseServerUrl(raw: string | null | undefined): ServerUrl | null {
+  let u: URL;
+  try {
+    u = new URL((raw ?? '').trim());
+  } catch {
+    return null;
+  }
+  if ((u.protocol !== 'http:' && u.protocol !== 'https:') || !u.hostname || u.username || u.password) return null;
+  return { base: `${u.origin}${u.pathname.replace(/\/+$/, '')}`, host: u.host };
 }
 
 /** Matro web: `{server_url}/#/title/movie/603`. Null when the link has no usable server. */
 export function matroWebUrl(serverUrl: string | null | undefined, type: 'movie' | 'tv', tmdbId: number): string | null {
-  const base = httpBase(serverUrl);
-  return base ? `${base}/#/title/${type}/${tmdbId}` : null;
+  const s = parseServerUrl(serverUrl);
+  return s ? `${s.base}/#/title/${type}/${tmdbId}` : null;
 }
 
 /** Matro on Android. */
@@ -98,7 +110,7 @@ export function pickMatroLink(links: AppLink[], library: LinkLibraryEntry[], tmd
   const holding = new Set(library.filter((e) => e.tmdbId === tmdbId && e.type === type).map((e) => e.linkId));
   const stamp = (l: AppLink) => Date.parse(l.lastUsedAt ?? l.createdAt) || 0;
   const live = links
-    .filter((l) => l.app === 'matro' && !l.revokedAt && holding.has(l.id) && httpBase(l.serverUrl))
+    .filter((l) => l.app === 'matro' && !l.revokedAt && holding.has(l.id) && parseServerUrl(l.serverUrl))
     .sort((a, b) => stamp(b) - stamp(a));
   return live[0] ?? null;
 }
@@ -111,8 +123,8 @@ function day(iso: string | null): string | null {
 
 /** 'Matro · Living room · matro.example.com' */
 export function linkTitle(l: AppLink): string {
-  const app = l.app === 'matro' ? 'Matro' : l.app === 'mcp' ? 'MCP' : l.app;
-  const host = l.serverUrl ? l.serverUrl.replace(/^https?:\/\//i, '').replace(/\/+$/, '') : '';
+  const app = appName(l.app);
+  const host = parseServerUrl(l.serverUrl)?.host ?? '';
   return [app, l.label, host].filter((p, i, a) => p && a.indexOf(p) === i).join(' · ');
 }
 
@@ -121,4 +133,42 @@ export function linkDates(l: AppLink): string {
   const made = day(l.createdAt);
   const used = day(l.lastUsedAt);
   return [made ? `Linked ${made}` : null, used ? `Last used ${used}` : 'Not used yet'].filter(Boolean).join(' · ');
+}
+
+export type LinkPreview = { app: string; label: string | null; serverUrl: string | null; scopes: string[]; expiresAt: string | null };
+
+export function toLinkPreview(r: { app: string; label?: string | null; server_url?: string | null; scopes?: string[] | null; expires_at?: string | null }): LinkPreview {
+  return { app: r.app, label: r.label ?? null, serverUrl: r.server_url ?? null, scopes: r.scopes ?? [], expiresAt: r.expires_at ?? null };
+}
+
+export function appName(app: string): string {
+  return app === 'matro' ? 'Matro' : app === 'mcp' ? 'MCP' : app;
+}
+
+const SCOPE_WORDS: Record<string, string> = {
+  read: 'Read your ratings and watchlist',
+  write: 'Add ratings and watches to your titles',
+};
+
+/** What the scopes allow, in plain words. Unknown scopes are shown as-is rather than hidden. */
+export function scopeWords(scopes: string[]): string[] {
+  return scopes.map((s) => SCOPE_WORDS[s] ?? `Scope: ${s}`);
+}
+
+// A code survives a Google sign-in (the page or app is left and re-entered) for this attempt only.
+const RETURN_TTL_MS = 15 * 60 * 1000;
+
+export function encodeLinkReturn(code: string, now: number): string {
+  return JSON.stringify({ code, at: now });
+}
+
+/** The remembered code, if it is well formed and fresh; null otherwise. */
+export function decodeLinkReturn(raw: string | null | undefined, now: number): string | null {
+  try {
+    const v = JSON.parse(raw ?? '') as { code?: unknown; at?: unknown };
+    if (typeof v.code !== 'string' || typeof v.at !== 'number' || now - v.at > RETURN_TTL_MS || v.at > now + 1000) return null;
+    return normalizeLinkCode(v.code);
+  } catch {
+    return null;
+  }
 }
