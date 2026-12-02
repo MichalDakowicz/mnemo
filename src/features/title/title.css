@@ -241,6 +241,7 @@
 .tl { display: flex; padding: 6px 3px; color: #ece9e45c; transition: color .35s var(--ease); }
 .tl:hover, .tl:focus-visible { color: var(--text); }
 .tl span { display: block; background: currentColor; mask: center / contain no-repeat; -webkit-mask: center / contain no-repeat; }
+.tl-matro { align-items: center; font-size: 12px; font-weight: 500; letter-spacing: -.01em; white-space: nowrap; }
 .tl-tmdb span { width: 68px; height: 9px; mask-image: url('../../assets/tmdb.svg'); -webkit-mask-image: url('../../assets/tmdb.svg'); }
 .tl-imdb span { width: 40px; height: 16px; mask-image: url('../../assets/imdb.svg'); -webkit-mask-image: url('../../assets/imdb.svg'); }
 @media (max-width: 640px) { .title-links { gap: 8px; } .tl-tmdb span { width: 52px; } .tl-imdb span { width: 32px; } }
