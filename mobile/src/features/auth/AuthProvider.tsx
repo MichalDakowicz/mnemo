@@ -3,7 +3,7 @@ import { createContext, useContext, useEffect, useState } from 'react';
 
 import { supabase } from '@/lib/supabase';
 
-import { clearOAuthError } from './authActions';
+import { clearOAuthError, clearPendingAuth } from './authActions';
 
 type AuthContextValue = {
   session: Session | null;
@@ -28,8 +28,9 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       setLoading(false);
     });
 
-    const { data: subscription } = supabase.auth.onAuthStateChange((_event, nextSession) => {
+    const { data: subscription } = supabase.auth.onAuthStateChange((event, nextSession) => {
       if (nextSession) clearOAuthError();
+      if (event === 'SIGNED_OUT') void clearPendingAuth().catch(() => {});
       setSession(nextSession);
       setLoading(false);
     });

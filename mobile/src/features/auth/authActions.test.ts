@@ -4,8 +4,12 @@ const mocks = vi.hoisted(() => ({
   storage: new Map<string, string>(),
   nonce: vi.fn(),
   signIn: vi.fn(),
+  signInWithPassword: vi.fn(),
+  signOut: vi.fn(),
   openBrowser: vi.fn(),
   exchange: vi.fn(),
+  linkingUrl: vi.fn<() => string | null>(),
+  clearInitialUrl: vi.fn(),
 }));
 
 vi.mock('@react-native-async-storage/async-storage', () => ({
@@ -18,7 +22,8 @@ vi.mock('@react-native-async-storage/async-storage', () => ({
 vi.mock('expo-linking', () => ({
   createURL: (path: string, options: { queryParams: { attempt: string } }) =>
     `mnemo://${path}?${new URLSearchParams(options.queryParams)}`,
-  getLinkingURL: () => 'mnemo://link?code=ABCD-2345',
+  getLinkingURL: mocks.linkingUrl,
+  clearInitialURL: mocks.clearInitialUrl,
 }));
 vi.mock('expo-modules-core', () => ({ uuid: { v4: mocks.nonce } }));
 vi.mock('expo-web-browser', () => ({
@@ -26,7 +31,12 @@ vi.mock('expo-web-browser', () => ({
   openAuthSessionAsync: mocks.openBrowser,
 }));
 vi.mock('@/lib/supabase', () => ({
-  supabase: { auth: { signInWithOAuth: mocks.signIn, exchangeCodeForSession: mocks.exchange } },
+  supabase: { auth: {
+    signInWithOAuth: mocks.signIn,
+    signInWithPassword: mocks.signInWithPassword,
+    signOut: mocks.signOut,
+    exchangeCodeForSession: mocks.exchange,
+  } },
 }));
 
 const ATTEMPT = 'b45def94-88b6-463f-8229-a2e3eb3f5ba2';
@@ -39,8 +49,12 @@ beforeEach(() => {
   vi.resetModules();
   vi.resetAllMocks();
   mocks.storage.clear();
+  mocks.linkingUrl.mockReturnValue('mnemo://link?code=ABCD-2345');
+  mocks.clearInitialUrl.mockImplementation(() => { mocks.linkingUrl.mockReturnValue(null); });
   mocks.nonce.mockReturnValue(ATTEMPT);
   mocks.signIn.mockResolvedValue({ data: { url: 'https://auth.example/authorize' }, error: null });
+  mocks.signInWithPassword.mockResolvedValue({ error: null });
+  mocks.signOut.mockResolvedValue({ error: null });
   mocks.openBrowser.mockResolvedValue({ type: 'dismiss' });
   mocks.exchange.mockResolvedValue({ error: null });
 });
@@ -89,16 +103,43 @@ describe('Google OAuth callbacks', () => {
     expect(await restarted.takeOAuthLinkCode(ATTEMPT)).toBeNull();
   });
 
-  it('exchanges once when the browser result and Linking both deliver a valid callback', async () => {
+  it('keeps sign-in pending if Linking claims the callback before the browser returns', async () => {
+    vi.useFakeTimers();
     const auth = await import('./authActions');
-    let delivery: Promise<void> | undefined;
-    mocks.openBrowser.mockImplementation(async () => {
-      delivery = auth.handleOAuthCallback(CALLBACK);
-      return { type: 'success', url: CALLBACK };
-    });
+    const browser = Promise.withResolvers<{ type: 'success'; url: string }>();
+    const exchange = Promise.withResolvers<{ error: null }>();
+    mocks.openBrowser.mockReturnValue(browser.promise);
+    mocks.exchange.mockReturnValue(exchange.promise);
+    const signInFinished = vi.fn();
+    const signIn = auth.signInWithGoogle().then(signInFinished);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(mocks.openBrowser).toHaveBeenCalledTimes(1);
 
+    const delivery = auth.handleOAuthCallback(CALLBACK);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(mocks.exchange).toHaveBeenCalledExactlyOnceWith('provider-code');
+    browser.resolve({ type: 'success', url: CALLBACK });
+    const repeatFinished = vi.fn();
+    const repeat = auth.handleOAuthCallback(CALLBACK).then(repeatFinished);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(signInFinished).not.toHaveBeenCalled();
+    expect(repeatFinished).not.toHaveBeenCalled();
+
+    exchange.resolve({ error: null });
+    await Promise.all([delivery, repeat, signIn]);
+    expect(mocks.exchange).toHaveBeenCalledExactlyOnceWith('provider-code');
+    expect(await auth.takeOAuthLinkCode(ATTEMPT)).toBe('ABCD-2345');
+  });
+
+  it('keeps a warm Android dismissal waiting for the Linking callback', async () => {
+    const auth = await import('./authActions');
     await auth.signInWithGoogle();
-    await delivery;
+    expect(mocks.exchange).not.toHaveBeenCalled();
+    expect(mocks.storage.has(ATTEMPT_KEY)).toBe(true);
+    expect(mocks.storage.has(LINK_KEY)).toBe(true);
+
+    mocks.linkingUrl.mockReturnValue(CALLBACK);
+    await auth.handleOAuthCallback(CALLBACK);
     expect(mocks.exchange).toHaveBeenCalledExactlyOnceWith('provider-code');
     expect(await auth.takeOAuthLinkCode(ATTEMPT)).toBe('ABCD-2345');
   });
@@ -115,12 +156,27 @@ describe('Google OAuth callbacks', () => {
     expect(mocks.storage.has(LINK_KEY)).toBe(true);
   });
 
+  it.each([{ skew: 1000, accepted: true }, { skew: 1001, accepted: false }])(
+    'bounds the expiry after a $skew ms backward clock change',
+    async ({ skew, accepted }) => {
+      vi.useFakeTimers();
+      const auth = await import('./authActions');
+      await auth.signInWithGoogle();
+      vi.setSystemTime(Date.now() - skew);
+
+      await auth.handleOAuthCallback(CALLBACK);
+      expect(mocks.exchange).toHaveBeenCalledTimes(accepted ? 1 : 0);
+      expect(mocks.storage.has(ATTEMPT_KEY)).toBe(false);
+    },
+  );
+
   it('clears the attempt and link on explicit browser cancellation', async () => {
     const auth = await import('./authActions');
     mocks.openBrowser.mockResolvedValue({ type: 'cancel' });
     await auth.signInWithGoogle();
     await auth.handleOAuthCallback(CALLBACK);
     expect(mocks.storage.size).toBe(0);
+    expect(mocks.linkingUrl()).toBeNull();
     expect(mocks.exchange).not.toHaveBeenCalled();
   });
 
@@ -185,5 +241,82 @@ describe('Google OAuth callbacks', () => {
     resolve({ error: null });
     expect(await destination).toBe('ABCD-2345');
     expect(listener).toHaveLastReturnedWith(null);
+  });
+
+  it('clears the link and reports the real error if an exchange fails after timeout', async () => {
+    vi.useFakeTimers();
+    const auth = await import('./authActions');
+    await auth.signInWithGoogle();
+    const listener = vi.fn(() => auth.getOAuthError());
+    auth.subscribeOAuthError(listener);
+    const exchange = Promise.withResolvers<{ error: { message: string } }>();
+    mocks.exchange.mockReturnValue(exchange.promise);
+    const callback = auth.handleOAuthCallback(CALLBACK);
+
+    await vi.advanceTimersByTimeAsync(15_000);
+    await callback;
+    expect(listener).toHaveLastReturnedWith('Sign-in took too long. Try again.');
+    expect(mocks.storage.has(LINK_KEY)).toBe(true);
+
+    exchange.resolve({ error: { message: 'invalid_grant' } });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(listener).toHaveLastReturnedWith('invalid_grant');
+    expect(mocks.storage.has(LINK_KEY)).toBe(false);
+    expect(await auth.takeOAuthLinkCode(ATTEMPT)).toBeNull();
+  });
+
+  it('ignores a late failure after the signed-out cleanup invalidates the callback', async () => {
+    vi.useFakeTimers();
+    const auth = await import('./authActions');
+    await auth.signInWithGoogle();
+    const exchange = Promise.withResolvers<{ error: { message: string } }>();
+    mocks.exchange.mockReturnValue(exchange.promise);
+    const callback = auth.handleOAuthCallback(CALLBACK);
+    await vi.advanceTimersByTimeAsync(15_000);
+    await callback;
+
+    await auth.clearPendingAuth();
+    expect(mocks.storage.size).toBe(0);
+    exchange.resolve({ error: { message: 'invalid_grant' } });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(auth.getOAuthError()).toBeNull();
+  });
+});
+
+describe('Matro link cleanup', () => {
+  it.each(['sign-out', 'email sign-in', 'link consumption', 'link cancellation'])(
+    'prevents reuse of the initial link after %s',
+    async (action) => {
+      const auth = await import('./authActions');
+      const { forgetLinkCode } = await import('./linkReturn');
+      await auth.signInWithGoogle();
+
+      if (action === 'sign-out') await auth.signOut();
+      else if (action === 'email sign-in') await auth.signInWithEmail('test@example.com', 'password');
+      else if (action === 'link cancellation') await forgetLinkCode();
+      else {
+        await auth.handleOAuthCallback(CALLBACK);
+        expect(await auth.takeOAuthLinkCode(ATTEMPT)).toBe('ABCD-2345');
+      }
+
+      expect(mocks.linkingUrl()).toBeNull();
+      const nextAttempt = '9fe22be2-054a-4822-a860-c50af507fbe9';
+      mocks.nonce.mockReturnValue(nextAttempt);
+      await auth.signInWithGoogle();
+      await auth.handleOAuthCallback(`mnemo://auth-callback?attempt=${nextAttempt}&code=next-code`);
+      expect(await auth.takeOAuthLinkCode(nextAttempt)).toBeNull();
+    },
+  );
+
+  it('ignores the discarded URL when the platform leaves it cached', async () => {
+    const auth = await import('./authActions');
+    mocks.clearInitialUrl.mockImplementation(() => {});
+    await auth.signOut();
+    await auth.signInWithGoogle();
+    expect(mocks.storage.has(LINK_KEY)).toBe(false);
+
+    mocks.linkingUrl.mockReturnValue('mnemo://link?code=ABCD-5678');
+    await auth.signInWithGoogle();
+    expect(mocks.storage.has(LINK_KEY)).toBe(true);
   });
 });

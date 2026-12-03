@@ -36,6 +36,7 @@ export function claimOAuthAttempt(attempt: string) {
     const stored = await readAttempt();
     if (stored?.attempt !== attempt) return false;
     await AsyncStorage.removeItem(KEY);
-    return typeof stored.expiresAt === 'number' && Date.now() < stored.expiresAt;
+    const remaining = typeof stored.expiresAt === 'number' ? stored.expiresAt - Date.now() : 0;
+    return remaining > 0 && remaining <= TTL_MS + 1000;
   });
 }

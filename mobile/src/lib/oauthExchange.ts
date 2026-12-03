@@ -27,7 +27,7 @@ function toError(err: unknown): Error {
  */
 export function createOAuthExchanger(deps: {
   exchange: ExchangeFn;
-  onFailure?: () => void | Promise<void>;
+  onFailure?: (error: Error) => void | Promise<void>;
   /** Stops waiting after this long without cancelling the exchange (default 15 s). */
   timeoutMs?: number;
   now?: () => number;
@@ -40,9 +40,9 @@ export function createOAuthExchanger(deps: {
   let succeededAt: number | null = null;
   let generation = 0;
 
-  const notifyFailure = async () => {
+  const notifyFailure = async (error: Error) => {
     try {
-      await deps.onFailure?.();
+      await deps.onFailure?.(error);
     } catch {
       // cleanup errors never mask the exchange error
     }
@@ -55,11 +55,12 @@ export function createOAuthExchanger(deps: {
       if (generation === startedIn) succeededAt = now();
       return { ok: true };
     } catch (err) {
+      const error = toError(err);
       if (generation === startedIn) {
         succeededAt = null;
-        await notifyFailure();
+        await notifyFailure(error);
       }
-      return { ok: false, error: toError(err) };
+      return { ok: false, error };
     } finally {
       inFlight.delete(code);
     }
