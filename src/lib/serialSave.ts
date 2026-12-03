@@ -85,7 +85,7 @@ export async function writeAttempts<F>(
 ): Promise<SaveAttempt<F> | null> {
   for (;;) {
     const replay = store.current?.key === key ? store.current : null;
-    // too old to replay: the server forgets save ids after a day, so it could apply twice
+    // too old to replay: the server forgets save ids after 30 days, so it could apply twice
     if (replay && isStaleAttempt(replay, Date.parse(now()))) return replay;
     const next = replay ? null : edit();
     if (!replay && !next) return null;
