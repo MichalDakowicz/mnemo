@@ -9,6 +9,7 @@ import { colors } from '@/theme/colors';
 import { AccountSection } from './AccountSection';
 import { DataSection } from './DataSection';
 import { LibrarySection } from './LibrarySection';
+import { LinkedAppsSection } from './LinkedAppsSection';
 import { PrivacySection } from './PrivacySection';
 import { ProfileSection } from './ProfileSection';
 import { StatsGoalsSection } from './StatsGoalsSection';
@@ -28,6 +29,7 @@ export function SettingsScreen() {
       <PrivacySection />
       <StatsGoalsSection />
       <DataSection />
+      <LinkedAppsSection />
       <AccountSection />
       <View style={styles.foot}>
         <Text style={styles.footText}>Mnemo</Text>

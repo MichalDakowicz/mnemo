@@ -3,13 +3,15 @@ import { useQuery } from '@tanstack/react-query';
 import { useMovies } from '@/hooks/useMovies';
 import { useUserSettings } from '@/hooks/useUserSettings';
 import { useMediaMetadata, useSimilarMedia } from '@/hooks/useTmdb';
+import { ownedRow } from '@/lib/duplicates';
 import { fetchTitleExtras, type TitleExtras } from '@/lib/tmdbExtra';
 import type { MediaType, Movie } from '@/types/movie';
 
 /** Everything the page reads about one title: the TMDB side, and your row if you own it. */
 export function useTitle(type: MediaType, tmdbId: number) {
   const { movies, loading: libraryLoading } = useMovies();
-  const owned: Movie | null = movies.find((m) => m.tmdbId === tmdbId && m.type === type) ?? null;
+  // The oldest copy when the title is in the library twice: the same row the Matro link uses.
+  const owned: Movie | null = ownedRow(movies, type, tmdbId);
 
   const ownedIds = new Set(movies.filter((m) => m.type === type && m.tmdbId).map((m) => m.tmdbId as number));
 

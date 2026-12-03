@@ -148,3 +148,16 @@ export function findDuplicates(movies: Movie[]): DuplicateGroup[] {
 export function duplicateRowCount(groups: DuplicateGroup[]): number {
   return groups.reduce((total, group) => total + group.remove.length, 0);
 }
+
+/**
+ * "Your" row for a title when the library holds it more than once: the oldest (added
+ * first, then lowest id), the same row the Matro link reads and writes.
+ */
+export function ownedRow(movies: Movie[], type: Movie['type'], tmdbId: number): Movie | null {
+  let best: Movie | null = null;
+  for (const m of movies) {
+    if (m.type !== type || m.tmdbId !== tmdbId) continue;
+    if (!best || m.addedAt < best.addedAt || (m.addedAt === best.addedAt && m.id < best.id)) best = m;
+  }
+  return best;
+}

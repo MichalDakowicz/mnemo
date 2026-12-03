@@ -1,7 +1,9 @@
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 
 import { useAuth } from '@/features/auth/AuthProvider';
-import { dropMovie, moviesQueryKey, patchMovie, refreshMovie } from '@/hooks/moviesCache';
+import { dropMovie, moviesQueryKey, patchMovie, refreshMovie, reloadMovie } from '@/hooks/moviesCache';
+import { PATCHED_COLUMNS, type MoviePatch } from '@/lib/moviePatch';
+import { saveError } from '@/lib/serialSave';
 import { applyMovieUpdate } from '@/lib/movieUpdate';
 import { normalizeMovie, toMovieRow, type MovieRow } from '@/lib/normalizeMovie';
 import { stripUndefined } from '@/lib/stripUndefined';
@@ -75,21 +77,48 @@ export function useMovies() {
     });
   };
 
-  const updateMovie = async (movieId: string, updates: Partial<Movie>, options: { silent?: boolean } = {}) => {
-    if (!user) return;
+  /**
+   * `options.save` is the title form's way to write: one movie_save call (one transaction,
+   * idempotent per `save.id`) with the plain columns of `updates` plus `save.fields`, and the
+   * JSON edits as fine-grained `save.ops` merged into the row as it is now. `updates` still
+   * carries the JSON fields whole, for the preview and the activity rules.
+   */
+  const updateMovie = async (
+    movieId: string,
+    updates: Partial<Movie>,
+    options: { silent?: boolean; save?: { id: string; ops: MoviePatch | null; fields?: Record<string, unknown> } } = {},
+  ) => {
+    if (!user) {
+      // the title form counts a return as saved; signed out, its edit must stay unsaved
+      if (options.save) throw new Error('not_authenticated');
+      return;
+    }
 
-    const currentMovie = query.data?.find((m) => m.id === movieId);
-    const row = stripUndefined(toMovieRow(updates));
+    // From the cache as it is now, not this render's copy: back-to-back saves each roll back to
+    // the row the one before them left.
+    const currentMovie = queryClient.getQueryData<Movie[]>(queryKey)?.find((m) => m.id === movieId);
+    const row: Record<string, unknown> = stripUndefined(toMovieRow(updates));
+    if (options.save) for (const column of PATCHED_COLUMNS) delete row[column];
 
     // Show the change at once and let the write catch up: the list used to move
     // only after the update, the activity insert and a re-read had each come back.
     if (currentMovie) patchMovie(queryClient, user.id, applyMovieUpdate(currentMovie, updates));
 
-    const { error } = await supabase.from('movies').update(row).eq('id', movieId);
+    const { error, status } = options.save
+      ? await supabase.rpc('movie_save', {
+          p_movie_id: movieId,
+          p_fields: { ...row, ...options.save.fields },
+          p_ops: options.save.ops ?? {},
+          p_save_id: options.save.id,
+        })
+      : await supabase.from('movies').update(row).eq('id', movieId);
     if (error) {
-      // The preview was wrong; the server's copy is the truth.
+      // The preview was wrong: put the row back at once (a retry diffs against it, and the
+      // re-read below may fail offline), then take the server's copy when it comes.
+      if (currentMovie) patchMovie(queryClient, user.id, currentMovie);
       void refreshMovie(queryClient, user.id, movieId);
-      throw error;
+      // the HTTP status tells a request that never reached the database from one that got lost
+      throw saveError(error, status);
     }
 
     if (currentMovie && !options.silent) {
@@ -165,5 +194,8 @@ export function useMovies() {
     addMovie,
     updateMovie,
     removeMovie,
+    /** The title as the server has it now (null: gone), put into the cache. Rejects offline. */
+    reloadMovie: (movieId: string, current?: () => boolean) =>
+      user ? reloadMovie(queryClient, user.id, movieId, current) : Promise.reject(new Error('not_authenticated')),
   };
 }

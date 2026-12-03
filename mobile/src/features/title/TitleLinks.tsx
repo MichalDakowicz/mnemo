@@ -2,6 +2,9 @@ import type { ReactNode } from 'react';
 import { Linking, Pressable, StyleSheet, View } from 'react-native';
 import Svg, { Path } from 'react-native-svg';
 
+import { Text } from '@/components/ui/Text';
+
+import { useMatroTitleLink } from '@/features/links/useMatroTitleLink';
 import { colors } from '@/theme/colors';
 import type { MediaType } from '@/types/movie';
 
@@ -27,10 +30,31 @@ function Mark({ label, url, children }: { label: string; url: string; children: 
   );
 }
 
+// Matro's app first; with no app installed (or no handler for matro://) the server's web page opens instead.
+// openURL rather than canOpenURL: on Android 11+ canOpenURL says no to any scheme the manifest does not list.
+async function openInMatro(appUrl: string, webUrl: string) {
+  try {
+    await Linking.openURL(appUrl);
+  } catch {
+    await Linking.openURL(webUrl).catch(() => {});
+  }
+}
+
 /** The title's TMDB and IMDb pages as quiet marks in the head (the web puts them in the window chrome). */
 export function TitleLinks({ type, tmdbId, imdbId }: { type: MediaType; tmdbId: number; imdbId?: string | null }) {
+  const matro = useMatroTitleLink(type, tmdbId);
   return (
     <View style={styles.row}>
+      {matro ? (
+        <Pressable
+          accessibilityRole="link"
+          accessibilityLabel="Watch in Matro"
+          hitSlop={10}
+          onPress={() => void openInMatro(matro.appUrl, matro.webUrl)}
+          style={({ pressed }) => [styles.mark, pressed && { opacity: 0.6 }]}>
+          <Text style={{ fontSize: 12, fontWeight: '500', letterSpacing: -0.12, color: MARK }}>Watch in Matro</Text>
+        </Pressable>
+      ) : null}
       <Mark label="Open on TMDB" url={`https://www.themoviedb.org/${type}/${tmdbId}`}>
         <Svg width={52} height={7} viewBox="0 0 273.42 35.52"><Path d={TMDB_PATH} fill={MARK} /></Svg>
       </Mark>

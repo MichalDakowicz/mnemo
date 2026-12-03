@@ -1,9 +1,11 @@
 import {
   absorbUndatedWatches,
   buildMoviePayload,
+  changedPayload,
   fromMovie,
   recalcOverall,
   recalcSeasonsAverage,
+  undatedChange,
   type EditForm,
 } from './editForm';
 import { stepUndatedWatches } from '@/lib/watchCounts';
@@ -439,6 +441,66 @@ describe('fromMovie / buildMoviePayload round trip', () => {
   });
 });
 
+describe('changedPayload', () => {
+  it('sends nothing when nothing changed', () => {
+    const base = fromMovie(BASE_MOVIE);
+    expect(changedPayload(base, { ...base }, BASE_MOVIE)).toEqual({ remove: false, updates: {}, patch: null });
+  });
+
+  it('sends only the edited field, so a watch synced in meanwhile survives', () => {
+    const base = fromMovie(BASE_MOVIE);
+    // Matro logged a watch while the page was open; the form still holds the old state.
+    const synced: Movie = { ...BASE_MOVIE, watched: true, inWatchlist: false, timesWatched: 1, watchDates: [ISO], completedAt: ISO };
+    const result = changedPayload(base, { ...base, notes: 'great' }, synced);
+    expect(result).toEqual({ remove: false, updates: { notes: 'great' }, patch: null });
+  });
+
+  it('sends the watch fields when the edit touched them', () => {
+    const base = fromMovie(BASE_MOVIE);
+    const form: EditForm = { ...base, status: { ...base.status, inWatchlist: false, watched: true, timesWatched: 1 } };
+    const result = changedPayload(base, form, BASE_MOVIE);
+    if (result.remove) throw new Error('unexpected removal');
+    expect(result.updates).toMatchObject({ watched: true, inWatchlist: false, timesWatched: 1, status: 'Completed' });
+    expect(result.updates.notes).toBeUndefined();
+    expect(result.updates.ratings).toBeUndefined();
+  });
+
+  it('sends the episode log and its mirror for an episode tick, not the ratings', () => {
+    const show: Movie = { ...BASE_MOVIE, type: 'tv', numberOfEpisodes: 10, ratings: { overall: 4, seasons: { 1: { overall: 4 } } } };
+    const base = fromMovie(show);
+    const form: EditForm = { ...base, episodeWatchDates: { s1e1: [ISO] }, episodesWatched: { s1e1: true } };
+    const result = changedPayload(base, form, show);
+    if (result.remove) throw new Error('unexpected removal');
+    expect(Object.keys(result.updates).sort()).toEqual(['episodeWatchDates', 'episodesWatched']);
+    expect(result.patch).toEqual({ episodes: { s1e1: { add: [ISO] } }, episodes_watched: { s1e1: true } });
+  });
+
+  it('patches one field of one season, not the whole ratings object', () => {
+    const show: Movie = { ...BASE_MOVIE, type: 'tv', numberOfSeasons: 2, ratings: { overall: 4, seasons: { 1: { overall: 4 }, 2: { overall: 3 } } } };
+    const base = fromMovie(show);
+    const form: EditForm = { ...base, seasonRatings: { ...base.seasonRatings, 2: { ...base.seasonRatings[2], story: 4.5 } } };
+    const result = changedPayload(base, form, show);
+    if (result.remove) throw new Error('unexpected removal');
+    expect(result.patch).toEqual({ ratings: { seasons: { 2: { story: 4.5 } } } });
+  });
+
+  it('stamps a new film watch with the one `now` it is given', () => {
+    const film: Movie = { ...BASE_MOVIE, watched: true, inWatchlist: false, timesWatched: 1, watchDates: [ISO], completedAt: ISO };
+    const base = fromMovie(film);
+    const form: EditForm = { ...base, status: { ...base.status, timesWatched: 2 } };
+    const result = changedPayload(base, form, film, LATER);
+    if (result.remove) throw new Error('unexpected removal');
+    expect(result.patch).toEqual({ watch_dates: { add: [LATER] } });
+    expect(result.updates).toMatchObject({ timesWatched: 2, completedAt: LATER, watchDates: [ISO, LATER] });
+  });
+
+  it('still reports a removal', () => {
+    const base = fromMovie(BASE_MOVIE);
+    const form: EditForm = { ...base, status: { ...base.status, inWatchlist: false } };
+    expect(changedPayload(base, form, BASE_MOVIE)).toEqual({ remove: true });
+  });
+});
+
 describe('recalcOverall', () => {
   it('averages only the populated categories', () => {
     expect(recalcOverall({ story: 5, acting: 4, ending: 0, enjoyment: 0 })).toBe(4.5);
@@ -458,5 +520,13 @@ describe('recalcSeasonsAverage', () => {
         3: { overall: 0, story: 0, acting: 0, ending: 0, enjoyment: 0 },
       }),
     ).toBe(4.5);
+  });
+});
+
+describe('undatedChange', () => {
+  it('is sent only when the edit changed the undated count', () => {
+    const base = fromMovie({ ...BASE_MOVIE, watched: true, timesWatched: 2, completedAt: null });
+    expect(undatedChange(base, { ...base, notes: 'x' })).toBeUndefined();
+    expect(undatedChange(base, { ...base, status: { ...base.status, undatedWatches: 3 } })).toEqual({ undated_watches: 3 });
   });
 });

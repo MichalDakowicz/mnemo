@@ -5,6 +5,7 @@ import { DiscoverPage } from '@/pages/DiscoverPage';
 import { GenrePage } from '@/pages/GenrePage';
 import { FriendsPage } from '@/pages/FriendsPage';
 import { LibraryPage } from '@/pages/LibraryPage';
+import { LinkPage } from '@/pages/LinkPage';
 import { PersonPage } from '@/pages/PersonPage';
 import { ProfilePage } from '@/pages/ProfilePage';
 import { SettingsPage } from '@/pages/SettingsPage';
@@ -13,7 +14,7 @@ import { StatsPage } from '@/pages/StatsPage';
 import { StudioPage } from '@/pages/StudioPage';
 import { TitlePage } from '@/pages/TitlePage';
 
-// Route shapes: title /title/<movie|tv>/<tmdbId>, person /person/<tmdbId>, friend shelf /u/<userId>.
+// Route shapes: link /link?code=XXXX-XXXX, title /title/<movie|tv>/<tmdbId>, person /person/<tmdbId>, friend shelf /u/<userId>.
 export function App() {
   return (
     <Routes>
@@ -24,6 +25,7 @@ export function App() {
         <Route path="friends" element={<FriendsPage />} />
         <Route path="profile" element={<ProfilePage />} />
         <Route path="settings" element={<SettingsPage />} />
+        <Route path="link" element={<LinkPage />} />
         <Route path="title/:type/:id" element={<TitlePage />} />
         <Route path="person/:id" element={<PersonPage />} />
         <Route path="genre/:id" element={<GenrePage />} />

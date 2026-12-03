@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useState, useSyncExternalStore } from 'react';
 import { KeyboardAvoidingView, Platform, StyleSheet, TextInput, View } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
@@ -9,23 +9,26 @@ import { Text } from '@/components/ui/Text';
 import { colors } from '@/theme/colors';
 import { fonts } from '@/theme/fonts';
 
-import { signInWithEmail, signInWithGoogle } from './authActions';
+import { clearOAuthError, getOAuthError, signInWithEmail, signInWithGoogle, subscribeOAuthError } from './authActions';
 
 // Not covered by the design artboards: built from the same tokens. See docs/DESIGN-GAPS.md.
 export function SignInScreen() {
   const insets = useSafeAreaInsets();
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
-  const [error, setError] = useState<string | null>(null);
+  const [signInError, setSignInError] = useState<string | null>(null);
+  const oauthError = useSyncExternalStore(subscribeOAuthError, getOAuthError, getOAuthError);
+  const error = oauthError ?? signInError;
   const [busy, setBusy] = useState(false);
 
   const run = async (fn: () => Promise<void>) => {
     setBusy(true);
-    setError(null);
+    setSignInError(null);
+    clearOAuthError();
     try {
       await fn();
     } catch (e) {
-      setError(e instanceof Error ? e.message : 'Sign-in failed');
+      setSignInError(e instanceof Error ? e.message : 'Sign-in failed');
     } finally {
       setBusy(false);
     }

@@ -2,6 +2,7 @@ import type { QuickAddStatus } from '@/lib/titlePayload';
 import { mergeEpisodeMirror, showWatchCount, watchedEpisodeCount, type EpisodeWatchLog } from '@/lib/episodes';
 import { absorbUndatedWatches, datedPasses, totalWatches, undatedWatches } from '@/lib/watchCounts';
 import { latestWatch, normalizeWatchDates, resizeWatchLog } from '@/lib/watchDates';
+import { moviePatch, type MoviePatch } from '@/lib/moviePatch';
 import type { CastMember, MediaType, Movie, NamedRef, Ratings } from '@/types/movie';
 
 export type CategoryRatings = { story: number; acting: number; ending: number; enjoyment: number };
@@ -161,7 +162,7 @@ function statusLabel(status: QuickAddStatus): string {
  * and unchecked from the watchlist are treated as a removal - the same rule
  * legacy applied only to movies (TV keeps its row even at "no status").
  */
-export function buildMoviePayload(form: EditForm, current: Movie): EditSaveResult {
+export function buildMoviePayload(form: EditForm, current: Movie, now = new Date().toISOString()): EditSaveResult {
   // A series finished by ticking its last episode is watched, whether or not
   // the status buttons were touched. Without this the row saves as "Watchlist,
   // watched 0 times" and only *looks* finished, because the read boundary
@@ -186,7 +187,7 @@ export function buildMoviePayload(form: EditForm, current: Movie): EditSaveResul
   // watch leaves every stamp where it was (lib/watchDates).
   const nextTotal = derivedTimesWatched(form, status.watched);
   const undated = Math.min(status.undatedWatches ?? 0, nextTotal);
-  const watchDates = status.watched ? resizeWatchLog(form.watchDates, nextTotal - undated, new Date().toISOString()) : [];
+  const watchDates = status.watched ? resizeWatchLog(form.watchDates, nextTotal - undated, now) : [];
 
   // A series has no log of its own: its dated passes are the episode tracker's,
   // and completedAt is the day it was finished. Same rule as before - stamp today
@@ -198,7 +199,7 @@ export function buildMoviePayload(form: EditForm, current: Movie): EditSaveResul
   const completedAt =
     form.type === 'tv'
       ? status.watched
-        ? (finishedNow ? new Date().toISOString() : (form.completedAt ?? null))
+        ? (finishedNow ? now : (form.completedAt ?? null))
         : null
       : latestWatch(watchDates);
 
@@ -238,6 +239,42 @@ export function buildMoviePayload(form: EditForm, current: Movie): EditSaveResul
   };
 
   return { remove: false, updates };
+}
+
+export type FormSaveResult =
+  | { remove: true }
+  | { remove: false; updates: Partial<Movie>; patch: MoviePatch | null };
+
+/**
+ * The save payload cut down to what this edit changed, against `base` (the form as loaded,
+ * or as last saved). `updates` holds the changed fields - the JSON ones whole, for the
+ * on-screen preview and the activity rules - and `patch` the JSON edits at edit granularity,
+ * which is what actually gets written (movie_save): the row can move under an open
+ * page, a watch or rating synced in from Matro, and an unrelated edit must not write the
+ * page's stale copy back over it. One `now` stamps every synthetic date of the save.
+ */
+export function changedPayload(base: EditForm, form: EditForm, current: Movie, now = new Date().toISOString()): FormSaveResult {
+  const next = buildMoviePayload(form, current, now);
+  if (next.remove) return next;
+  const before = buildMoviePayload(base, current, now);
+  const prior: Partial<Movie> = before.remove ? {} : before.updates;
+  const updates: Partial<Movie> = {};
+  for (const key of Object.keys(next.updates) as (keyof Movie)[]) {
+    if (JSON.stringify(next.updates[key]) !== JSON.stringify(prior[key])) {
+      (updates as Record<string, unknown>)[key] = next.updates[key];
+    }
+  }
+  return { remove: false, updates, patch: moviePatch(prior, next.updates) };
+}
+
+/**
+ * The undated count for movie_save, only when this edit changed it: the server derives the
+ * total from the merged log plus this, or plus the row's own undated count when it is absent,
+ * so a stale copy from the page never overrides what arrived meanwhile.
+ */
+export function undatedChange(base: EditForm, form: EditForm): { undated_watches: number } | undefined {
+  const undated = form.status.undatedWatches ?? 0;
+  return undated === (base.status.undatedWatches ?? 0) ? undefined : { undated_watches: undated };
 }
 
 export function recalcOverall(ratings: CategoryRatings): number | null {

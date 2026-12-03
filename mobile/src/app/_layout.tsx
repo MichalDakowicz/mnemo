@@ -12,6 +12,7 @@ import { Grain } from '@/components/layout/Grain';
 import { ToastProvider } from '@/components/ui/Toast';
 import { AuthGate } from '@/features/auth/AuthGate';
 import { AuthProvider } from '@/features/auth/AuthProvider';
+import { useOAuthCallback } from '@/features/auth/useOAuthCallback';
 import { MoviesSync } from '@/features/movies/MoviesSync';
 import { queryClient } from '@/lib/queryClient';
 import { hydrateSeasonStore } from '@/lib/seasonStore';
@@ -22,13 +23,14 @@ void SplashScreen.preventAutoHideAsync();
 
 // Route shapes: title /title/<movie|tv>/<tmdbId>, person /person/<tmdbId>, friend shelf /u/<userId>.
 export default function RootLayout() {
+  const oauthBusy = useOAuthCallback();
   const [fontsLoaded] = useFonts(fontAssets);
   const [hydrated, setHydrated] = useState(false);
 
   useEffect(() => {
     void hydrateSeasonStore().finally(() => setHydrated(true));
   }, []);
-  const ready = fontsLoaded && hydrated;
+  const ready = fontsLoaded && hydrated && !oauthBusy;
   useEffect(() => {
     if (ready) void SplashScreen.hideAsync();
   }, [ready]);

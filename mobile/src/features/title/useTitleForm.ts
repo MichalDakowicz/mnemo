@@ -1,10 +1,6 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
-
 import { useMovies } from '@/hooks/useMovies';
 import {
   absorbUndatedWatches,
-  buildMoviePayload,
-  fromMovie,
   recalcOverall,
   recalcSeasonsAverage,
   type EditForm,
@@ -21,83 +17,24 @@ import {
 import { pickStatus, type StatusKey } from '@/lib/titleStatus';
 import type { Movie } from '@/types/movie';
 
-export type SaveState = 'idle' | 'saving' | 'saved' | 'error';
+import { useTitleSave } from './useTitleSave';
+
+export type { SaveState } from './useTitleSave';
+
 type RatingKey = 'overall' | 'story' | 'acting' | 'ending' | 'enjoyment';
 
-const SAVE_DELAY_MS = 700;
 const episodeKey = (season: number, n: number) => `s${season}e${n}`;
 const EMPTY_SEASON: SeasonRating = { overall: 0, story: 0, acting: 0, ending: 0, enjoyment: 0 };
 
 /**
- * The edit form of Radar's detail screen (useEditMovieForm), minus the save button:
- * every change updates the form at once and is written, debounced, with the same
- * payload Radar's Save writes (lib/editForm.buildMoviePayload).
+ * The edit form of Radar's detail screen (useEditMovieForm), minus the save button: each
+ * action commits a change to the form, which useTitleSave writes (debounced, only what changed).
  */
 export function useTitleForm(movie: Movie | null) {
-  const { updateMovie, removeMovie } = useMovies();
-  const [form, setForm] = useState<EditForm | null>(null);
-  const [initFor, setInitFor] = useState<string | null>(null);
-  const [revision, setRevision] = useState(0);
-  const [saveState, setSaveState] = useState<SaveState>('idle');
+  const { removeMovie } = useMovies();
+  const save = useTitleSave(movie);
+  const { form, commit } = save;
 
-  // Initialise once per title: later cache refreshes (realtime, our own writes) must not
-  // clobber what is being typed.
-  if (movie && initFor !== movie.id) {
-    setInitFor(movie.id);
-    setForm(fromMovie(movie));
-  } else if (!movie && initFor) {
-    setInitFor(null);
-    setForm(null);
-  }
-
-  const formRef = useRef(form);
-  const movieRef = useRef(movie);
-  const updateRef = useRef(updateMovie);
-  const pending = useRef(false);
-  useEffect(() => {
-    formRef.current = form;
-    movieRef.current = movie;
-    updateRef.current = updateMovie;
-  });
-
-  const flush = useCallback(async () => {
-    const f = formRef.current;
-    const m = movieRef.current;
-    if (!f || !m || !pending.current) return;
-    pending.current = false;
-    const result = buildMoviePayload(f, m);
-    // Radar's Save deletes a film left with no status; a click-to-save page must never do that.
-    if (result.remove) return;
-    const u = result.updates;
-    // Only moves that mean something to friends go to the activity feed, as one entry each.
-    const meaningful =
-      u.watched !== m.watched ||
-      u.inProgress !== m.inProgress ||
-      u.inWatchlist !== m.inWatchlist ||
-      (u.ratings?.overall ?? 0) !== (m.ratings.overall ?? 0);
-    setSaveState('saving');
-    try {
-      await updateRef.current(m.id, u, { silent: !meaningful });
-      setSaveState('saved');
-    } catch {
-      pending.current = true;
-      setSaveState('error');
-    }
-  }, []);
-
-  useEffect(() => {
-    if (revision === 0) return;
-    const t = setTimeout(() => void flush(), SAVE_DELAY_MS);
-    return () => clearTimeout(t);
-  }, [revision, flush]);
-  // Leaving the page writes whatever is still waiting.
-  useEffect(() => () => void flush(), [flush]);
-
-  const commit = useCallback((fn: (f: EditForm) => EditForm) => {
-    setForm((f) => (f ? fn(f) : f));
-    pending.current = true;
-    setRevision((r) => r + 1);
-  }, []);
   const update = (patch: Partial<EditForm>) => commit((f) => ({ ...f, ...patch }));
 
   const setStatus = (key: StatusKey) => commit((f) => ({ ...f, status: pickStatus(f.status, key) }));
@@ -180,14 +117,16 @@ export function useTitleForm(movie: Movie | null) {
     });
 
   const remove = async () => {
-    if (!movieRef.current) return;
-    pending.current = false;
-    await removeMovie(movieRef.current.id);
+    if (!movie) return;
+    save.settle();
+    await removeMovie(movie.id);
   };
 
   return {
     form,
-    saveState,
+    saveState: save.saveState,
+    saveMessage: save.saveMessage,
+    mayHaveSaved: save.mayHaveSaved,
     update,
     commit,
     setStatus,
@@ -202,10 +141,8 @@ export function useTitleForm(movie: Movie | null) {
     clearSeason,
     rewatchSeason,
     remove,
-    retrySave: () => {
-      pending.current = true;
-      void flush();
-    },
+    retrySave: save.retrySave,
+    discardChanges: save.discardChanges,
   };
 }
 
