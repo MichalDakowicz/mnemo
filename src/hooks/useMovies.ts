@@ -1,8 +1,9 @@
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 
 import { useAuth } from '@/features/auth/AuthProvider';
-import { dropMovie, moviesQueryKey, patchMovie, refreshMovie } from '@/hooks/moviesCache';
+import { dropMovie, moviesQueryKey, patchMovie, refreshMovie, reloadMovie } from '@/hooks/moviesCache';
 import { PATCHED_COLUMNS, type MoviePatch } from '@/lib/moviePatch';
+import { saveError } from '@/lib/serialSave';
 import { applyMovieUpdate } from '@/lib/movieUpdate';
 import { normalizeMovie, toMovieRow, type MovieRow } from '@/lib/normalizeMovie';
 import { stripUndefined } from '@/lib/stripUndefined';
@@ -117,7 +118,7 @@ export function useMovies() {
       if (currentMovie) patchMovie(queryClient, user.id, currentMovie);
       void refreshMovie(queryClient, user.id, movieId);
       // the HTTP status tells a request that never reached the database from one that got lost
-      throw Object.assign(error, { status });
+      throw saveError(error, status);
     }
 
     if (currentMovie && !options.silent) {
@@ -193,5 +194,8 @@ export function useMovies() {
     addMovie,
     updateMovie,
     removeMovie,
+    /** The title as the server has it now (null: gone), put into the cache. Rejects offline. */
+    reloadMovie: (movieId: string) =>
+      user ? reloadMovie(queryClient, user.id, movieId) : Promise.reject(new Error('not_authenticated')),
   };
 }

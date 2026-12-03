@@ -82,7 +82,8 @@ export function HeroActions({ tmdbId, type, owned, tf, tracker, adder, onRemove 
         {tf.saveState === 'saved' ? <Text style={styles.save}>Saved</Text> : null}
         {tf.saveState === 'error' ? (
           <Text style={[styles.save, { color: colors.warn }]}>
-            Could not save{tf.saveError ? `: ${tf.saveError}` : ''}.{' '}
+            {tf.saveError ?? 'Could not save.'}
+            {tf.mayHaveSaved ? ' It may already be saved; discarding reloads the saved title.' : ''}{' '}
             <Text accessibilityRole="button" accessibilityLabel="Retry saving" onPress={tf.retrySave} style={[styles.save, styles.retry]}>Retry</Text>
             {' · '}
             <Text

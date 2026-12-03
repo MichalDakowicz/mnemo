@@ -30,6 +30,14 @@ export function dropMovie(queryClient: QueryClient, userId: string, id: string) 
   queryClient.setQueryData<Movie[]>(moviesQueryKey(userId), (list) => (list ? removeMovieById(list, id) : list));
 }
 
+/** Re-reads one title into the cache and hands it back (null: it is gone). Rejects when the read fails. */
+export async function reloadMovie(queryClient: QueryClient, userId: string, id: string): Promise<Movie | null> {
+  const movie = await fetchMovieRow(id);
+  if (movie) patchMovie(queryClient, userId, movie);
+  else dropMovie(queryClient, userId, id);
+  return movie;
+}
+
 const running = new Map<string, Promise<void>>();
 const stale = new Set<string>();
 

@@ -73,6 +73,7 @@ export type SaveAttempt<F> = { key: string; form: F; base: F; id: string; now: s
  * (read after, so it sees the base that save moved) go out, under a new id. `store` holds an
  * attempt from just before it is sent until it is confirmed, so a failure leaves it there to
  * replay; `send` throws on failure. `edit()` returning null (the page left the title) stops.
+ * Returns the pending attempt it dropped unsent because it was too old to replay, else null.
  */
 export async function writeAttempts<F>(
   store: { current: SaveAttempt<F> | null },
@@ -80,21 +81,21 @@ export async function writeAttempts<F>(
   edit: () => { form: F; base: F } | null,
   send: (attempt: SaveAttempt<F>) => Promise<void>,
   now = () => new Date().toISOString(),
-): Promise<'done' | 'stale'> {
+): Promise<SaveAttempt<F> | null> {
   for (;;) {
     const replay = store.current?.key === key ? store.current : null;
     // too old to replay: the server forgets save ids after a day, so it could apply twice
     if (replay && isStaleAttempt(replay, Date.parse(now()))) {
       store.current = null;
-      return 'stale';
+      return replay;
     }
     const next = replay ? null : edit();
-    if (!replay && !next) return 'done';
+    if (!replay && !next) return null;
     const attempt = replay ?? { key, ...next!, id: saveId(), now: now() };
     store.current = attempt;
     await send(attempt);
     if (store.current === attempt) store.current = null;
-    if (!replay) return 'done';
+    if (!replay) return null;
   }
 }
 
@@ -106,20 +107,31 @@ export function isStaleAttempt(attempt: { now: string }, nowMs = Date.now()): bo
 }
 
 type SaveError = { code?: unknown; status?: unknown; message?: unknown };
+
+/** A failed request as an Error carrying its PostgREST code and HTTP status, whatever came back. */
+export function saveError(error: unknown, status: number): Error & { code?: unknown; status: number } {
+  const e = typeof error === 'object' && error !== null ? (error as SaveError) : { message: String(error) };
+  const message = typeof e.message === 'string' ? e.message : String(error);
+  return Object.assign(new Error(message), { code: e.code, status });
+}
+
+const answered2xx = (status: number) => status >= 200 && status < 300;
 const SQLSTATE = /^[0-9A-Z]{5}$/;
 
 /**
  * Whether a failed save may still have landed, so it must be replayed (same id) before
  * anything newer. Only when nothing came back that proves otherwise: no response (status 0),
- * a timeout (408) or a 5xx that is not the database's own answer. A SQLSTATE (the RPC's
+ * a timeout (408), a 5xx that is not the database's own answer, or a 2xx whose body did not
+ * read (cut off after the commit, a captive portal). A SQLSTATE (the RPC's
  * transaction rolled back), a PostgREST PGRST error, any other 4xx (a proxy refusing the
  * request: it never reached the database) and a local not_authenticated did not commit.
  */
 export function saveMayHaveLanded(error: unknown): boolean {
   const e = (error ?? {}) as SaveError;
   if (e.message === 'not_authenticated') return false;
-  if (typeof e.code === 'string' && (SQLSTATE.test(e.code) || e.code.startsWith('PGRST'))) return false;
   const status = typeof e.status === 'number' ? e.status : 0;
+  if (answered2xx(status)) return true;
+  if (typeof e.code === 'string' && (SQLSTATE.test(e.code) || e.code.startsWith('PGRST'))) return false;
   return status === 0 || status === 408 || status >= 500;
 }
 
@@ -131,6 +143,6 @@ export function saveFailureReason(error: unknown): string {
   if (e.message === 'invalid_input') return 'The server refused this change';
   const status = typeof e.status === 'number' ? e.status : 0;
   if (status === 0) return 'No connection';
-  if (status === 408 || status >= 500) return 'The server did not answer';
+  if (status === 408 || status >= 500 || answered2xx(status)) return 'The server did not answer';
   return 'The server refused this change';
 }

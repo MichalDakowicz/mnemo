@@ -4,6 +4,7 @@ import {
   isStaleAttempt,
   saveFailureReason,
   saveId,
+  saveError,
   saveMayHaveLanded,
   serialSaver,
   writeAttempts,
@@ -204,7 +205,8 @@ describe('writeAttempts', () => {
   it('drops a pending save too old to replay, and sends nothing', async () => {
     const store = { current: { key: 'm1', form: { v: 1 }, base: { v: 0 }, id: 'old', now: '2026-12-02T12:00:00.000Z' } as SaveAttempt<Edit> | null };
     const sent: string[] = [];
-    expect(await writeAttempts(store, 'm1', () => ({ form: { v: 2 }, base: { v: 0 } }), async (a) => void sent.push(a.id), T)).toBe('stale');
+    const old = store.current;
+    expect(await writeAttempts(store, 'm1', () => ({ form: { v: 2 }, base: { v: 0 } }), async (a) => void sent.push(a.id), T)).toBe(old);
     expect(sent).toEqual([]);
     expect(store.current).toBeNull();
   });
@@ -216,6 +218,9 @@ describe('saveMayHaveLanded', () => {
     expect(saveMayHaveLanded({ status: 408 })).toBe(true);
     expect(saveMayHaveLanded({ code: '', message: '<html>502</html>', status: 502 })).toBe(true);
     expect(saveMayHaveLanded(new TypeError('fetch failed'))).toBe(true);
+    // a 2xx whose body would not parse: the server ran it
+    expect(saveMayHaveLanded({ message: 'Unexpected end of JSON input', status: 200 })).toBe(true);
+    expect(saveMayHaveLanded({ message: '<html>portal</html>', status: 200 })).toBe(true);
   });
 
   it('does not replay what never committed', () => {
@@ -237,6 +242,17 @@ describe('saveFailureReason', () => {
     expect(saveFailureReason({ message: 'TypeError: Failed to fetch', status: 0 })).toBe('No connection');
     expect(saveFailureReason({ status: 502 })).toBe('The server did not answer');
     expect(saveFailureReason({ status: 413 })).toBe('The server refused this change');
+    expect(saveFailureReason({ message: 'Unexpected end of JSON input', status: 200 })).toBe('The server did not answer');
+  });
+});
+
+describe('saveError', () => {
+  it('wraps any error body, a bare string too, as an Error with code and status', () => {
+    const e = saveError({ message: 'invalid_input', code: 'P0001' }, 400);
+    expect(e).toBeInstanceOf(Error);
+    expect(e).toMatchObject({ message: 'invalid_input', code: 'P0001', status: 400 });
+    expect(saveError('<html>413</html>', 413)).toMatchObject({ message: '<html>413</html>', status: 413 });
+    expect(saveMayHaveLanded(saveError('<html>413</html>', 413))).toBe(false);
   });
 });
 

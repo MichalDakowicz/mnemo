@@ -2,7 +2,7 @@ import type { Session, User } from '@supabase/supabase-js';
 import { createContext, useContext, useEffect, useState } from 'react';
 
 import { supabase } from '@/lib/supabase';
-import { clearUnsavedEdits } from '@/lib/unsavedEdits';
+import { clearUnsavedEdits, noteSignedInUser } from '@/lib/unsavedEdits';
 
 import { clearOAuthError, clearPendingAuth } from './authActions';
 
@@ -23,13 +23,9 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [loading, setLoading] = useState(true);
 
   useEffect(() => {
-    // Unsaved title edits are the signed-in user's: drop them on sign-out or a change of user.
-    let userId: string | null = null;
-    const track = (next: Session | null) => {
-      const id = next?.user.id ?? null;
-      if (id !== userId && userId !== null) clearUnsavedEdits();
-      userId = id;
-    };
+    // Unsaved title edits are the signed-in user's: drop them on sign-out or a change of user
+    // (noteSignedInUser remembers the last one across a sign-out).
+    const track = (next: Session | null) => noteSignedInUser(next?.user.id);
     supabase.auth.getSession().then(({ data }) => {
       if (data.session) clearOAuthError();
       track(data.session);

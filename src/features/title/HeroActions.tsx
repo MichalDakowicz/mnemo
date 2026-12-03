@@ -68,7 +68,8 @@ export function HeroActions({ tmdbId, type, owned, tf, tracker, adder, onRemove 
         {tf.saveState === 'saved' ? 'Saved' : null}
         {tf.saveState === 'error' ? (
           <>
-            Could not save{tf.saveError ? `: ${tf.saveError}` : ''}.{' '}
+            {tf.saveError ?? 'Could not save.'}
+            {tf.mayHaveSaved ? ' It may already be saved; discarding reloads the saved title.' : ''}{' '}
             <button type="button" className="text-button" onClick={tf.retrySave}>Retry</button>
             {' · '}
             <button type="button" className="text-button" onClick={tf.discardChanges} aria-label="Discard changes and show the saved title">
