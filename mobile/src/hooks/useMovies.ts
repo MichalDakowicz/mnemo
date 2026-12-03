@@ -195,7 +195,7 @@ export function useMovies() {
     updateMovie,
     removeMovie,
     /** The title as the server has it now (null: gone), put into the cache. Rejects offline. */
-    reloadMovie: (movieId: string) =>
-      user ? reloadMovie(queryClient, user.id, movieId) : Promise.reject(new Error('not_authenticated')),
+    reloadMovie: (movieId: string, current?: () => boolean) =>
+      user ? reloadMovie(queryClient, user.id, movieId, current) : Promise.reject(new Error('not_authenticated')),
   };
 }

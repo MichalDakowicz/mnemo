@@ -4,6 +4,7 @@ import {
   isStaleAttempt,
   saveFailureReason,
   saveId,
+  failedSave,
   saveError,
   saveMayHaveLanded,
   serialSaver,
@@ -202,13 +203,13 @@ describe('writeAttempts', () => {
     expect(sent).toEqual(['m1']);
   });
 
-  it('drops a pending save too old to replay, and sends nothing', async () => {
+  it('hands back a pending save too old to replay, sends nothing and keeps it pending', async () => {
     const store = { current: { key: 'm1', form: { v: 1 }, base: { v: 0 }, id: 'old', now: '2026-12-02T12:00:00.000Z' } as SaveAttempt<Edit> | null };
     const sent: string[] = [];
     const old = store.current;
     expect(await writeAttempts(store, 'm1', () => ({ form: { v: 2 }, base: { v: 0 } }), async (a) => void sent.push(a.id), T)).toBe(old);
     expect(sent).toEqual([]);
-    expect(store.current).toBeNull();
+    expect(store.current).toBe(old);
   });
 });
 
@@ -262,5 +263,22 @@ describe('isStaleAttempt', () => {
     expect(isStaleAttempt({ now: '2026-12-02T17:00:00.000Z' }, now)).toBe(false);
     expect(isStaleAttempt({ now: '2026-12-02T15:59:00.000Z' }, now)).toBe(true);
     expect(isStaleAttempt({ now: 'junk' }, now)).toBe(true);
+  });
+});
+
+describe('failedSave', () => {
+  const sending = { key: 'm1', form: 1, base: 0, id: 'a', now: '2026-12-03T12:00:00.000Z' };
+  it('replays only a save that may have landed, and keeps the draft', () => {
+    expect(failedSave({ message: 'TypeError: Failed to fetch', status: 0 }, sending)).toEqual({
+      replay: sending,
+      keep: true,
+      message: 'Could not save: No connection.',
+    });
+    expect(failedSave({ message: 'invalid_input', code: 'P0001', status: 400 }, sending)).toMatchObject({ replay: null, keep: true });
+    expect(failedSave({ status: 0 }, null).replay).toBeNull();
+  });
+
+  it('keeps no draft when signed out', () => {
+    expect(failedSave(new Error('not_authenticated'), sending)).toMatchObject({ replay: null, keep: false });
   });
 });

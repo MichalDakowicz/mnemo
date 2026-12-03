@@ -73,7 +73,8 @@ export type SaveAttempt<F> = { key: string; form: F; base: F; id: string; now: s
  * (read after, so it sees the base that save moved) go out, under a new id. `store` holds an
  * attempt from just before it is sent until it is confirmed, so a failure leaves it there to
  * replay; `send` throws on failure. `edit()` returning null (the page left the title) stops.
- * Returns the pending attempt it dropped unsent because it was too old to replay, else null.
+ * Returns a pending attempt too old to replay, unsent and still pending (the caller reloads
+ * the title before dropping it), else null.
  */
 export async function writeAttempts<F>(
   store: { current: SaveAttempt<F> | null },
@@ -85,10 +86,7 @@ export async function writeAttempts<F>(
   for (;;) {
     const replay = store.current?.key === key ? store.current : null;
     // too old to replay: the server forgets save ids after a day, so it could apply twice
-    if (replay && isStaleAttempt(replay, Date.parse(now()))) {
-      store.current = null;
-      return replay;
-    }
+    if (replay && isStaleAttempt(replay, Date.parse(now()))) return replay;
     const next = replay ? null : edit();
     if (!replay && !next) return null;
     const attempt = replay ?? { key, ...next!, id: saveId(), now: now() };
@@ -145,4 +143,12 @@ export function saveFailureReason(error: unknown): string {
   if (status === 0) return 'No connection';
   if (status === 408 || status >= 500 || answered2xx(status)) return 'The server did not answer';
   return 'The server refused this change';
+}
+
+/** What a failed save leaves behind: the attempt to replay (only one that may have landed), whether
+ * to keep the draft for a reopen (not when signed out: drafts went with the session), the message. */
+export function failedSave<F>(error: unknown, sending: SaveAttempt<F> | null) {
+  const replay = sending && saveMayHaveLanded(error) ? sending : null;
+  const signedOut = (error as { message?: unknown } | null)?.message === 'not_authenticated';
+  return { replay, keep: !signedOut, message: `Could not save: ${saveFailureReason(error)}.` };
 }

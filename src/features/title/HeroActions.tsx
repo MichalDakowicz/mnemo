@@ -66,9 +66,10 @@ export function HeroActions({ tmdbId, type, owned, tf, tracker, adder, onRemove 
       <p className={`ti-save${tf.saveState === 'error' ? ' err' : ''}`} role="status" aria-live="polite">
         {tf.saveState === 'saving' ? 'Saving…' : null}
         {tf.saveState === 'saved' ? 'Saved' : null}
+        {tf.saveState === 'idle' && tf.saveMessage ? tf.saveMessage : null}
         {tf.saveState === 'error' ? (
           <>
-            {tf.saveError ?? 'Could not save.'}
+            {tf.saveMessage ?? 'Could not save.'}
             {tf.mayHaveSaved ? ' It may already be saved; discarding reloads the saved title.' : ''}{' '}
             <button type="button" className="text-button" onClick={tf.retrySave}>Retry</button>
             {' · '}
