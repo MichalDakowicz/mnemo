@@ -3,16 +3,16 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { useMovies } from '@/hooks/useMovies';
 import { fromMovie, type EditForm } from '@/lib/editForm';
 import { failedSave, serialSaver, writeAttempts, type SaveAttempt, type SaveOutcome } from '@/lib/serialSave';
-import { foldSaved, planSave, rebaseOnLive } from '@/lib/titleSave';
-import { keepDraft, sameEdit, unsavedEdits as unsaved, unsavedEpoch, type UnsavedEdit } from '@/lib/unsavedEdits';
+import { foldSaved, planSave } from '@/lib/titleSave';
+import { keepDraft, unsavedEdits as unsaved, unsavedEpoch, type UnsavedEdit } from '@/lib/unsavedEdits';
 import type { Movie } from '@/types/movie';
 
 export type SaveState = 'idle' | 'saving' | 'saved' | 'error';
 
 const SAVE_DELAY_MS = 700;
-const EXPIRED_DROPPED = 'An earlier save never got an answer and has expired. This is the title as saved.';
-const EXPIRED_HELD =
-  'An earlier save never got an answer and has expired: it may or may not have landed, and it is not sent again. Your later changes are kept on the title as saved: Retry sends them, Discard drops them.';
+const DISCARDING = new Error('discarding'); // a send refused while Discard reloads
+const EXPIRED_DROPPED =
+  'Changes from more than 25 days ago could not be confirmed and were not kept. This is the title as saved.';
 const RELOAD_FAILED = 'Could not load the saved title. Try again when online.';
 
 /**
@@ -21,10 +21,9 @@ const RELOAD_FAILED = 'Could not load the saved title. Try again when online.';
  *
  * - A save with no answer may have landed: it is replayed unchanged (same id) before anything
  *   newer (writeAttempts). Failed edits are kept for a reopen (unsavedEdits).
- * - An expired save (too old to replay) always reloads the title first and is never sent
- *   again. Edits made after it are rebased on the reloaded title (rebaseOnLive) as a held
- *   draft: shown in error, sent only by Retry. With none, the reloaded title shows with a
- *   notice. Offline, the expired save stays pending and Retry reloads again.
+ * - An expired save (older than ATTEMPT_MAX_AGE_MS, 25 days) is never sent: the title is
+ *   reloaded and the expired save and every edit made after it are dropped, with a notice.
+ *   Offline, everything stays pending and Retry reloads again.
  * - A reload (Discard, expiry) is superseded by any commit, Retry, Discard, send or title
  *   switch that happens while it runs, and then changes nothing. While Discard reloads,
  *   nothing is written.
@@ -43,15 +42,15 @@ export function useTitleSave(movie: Movie | null) {
   const [mayHaveSaved, setMayHaveSaved] = useState(false);
 
   // Initialise once per title: later cache refreshes (realtime, our own writes) must not
-  // clobber what is being typed. A held draft opens in error, waiting for Retry or Discard.
+  // clobber what is being typed.
   if (movie && initFor !== movie.id) {
     const loaded = fromMovie(movie);
     const draft = unsaved.get(movie.id);
     setInitFor(movie.id);
     setForm(draft?.form ?? loaded);
     setBase(draft?.base ?? loaded);
-    setSaveState(draft?.held ? 'error' : 'idle');
-    setSaveMessage(draft?.held ? EXPIRED_HELD : null);
+    setSaveState('idle');
+    setSaveMessage(null);
     setMayHaveSaved(false);
   } else if (!movie && initFor) {
     setInitFor(null);
@@ -75,13 +74,13 @@ export function useTitleSave(movie: Movie | null) {
   const updateRef = useRef(updateMovie);
   const reloadRef = useRef(reloadMovie);
   const lastAttempt = useRef<SaveAttempt<EditForm> | null>(null);
-  const heldRef = useRef(false); // edits after an expired save: only Retry sends them
   const opRef = useRef(0); // bumped by anything a running reload must not override
-  const discardingRef = useRef(false); // Discard is reloading: nothing may be written meanwhile
+  // Discard is reloading (its op number): nothing may be written meanwhile.
+  const discardingRef = useRef<number | null>(null);
   /** Something newer than a running reload: it no longer applies, and writing may resume. */
   const supersede = () => {
     opRef.current += 1;
-    discardingRef.current = false;
+    discardingRef.current = null;
   };
   const syncRefs = () => {
     if (refsFor.current === initFor) return;
@@ -91,7 +90,6 @@ export function useTitleSave(movie: Movie | null) {
     baseRef.current = base;
     const draft = initFor ? unsaved.get(initFor) : undefined;
     lastAttempt.current = draft?.attempt ?? null;
-    heldRef.current = !!draft?.held;
     supersede();
   };
   // One save at a time per title; edits made while one is out are written right after it.
@@ -125,11 +123,10 @@ export function useTitleSave(movie: Movie | null) {
     }
   };
 
-  /** Shows `live` with nothing pending: no draft, no owed save, no held edits. */
+  /** Shows `live` with nothing pending: no draft, no owed save. */
   const dropPending = (m: Movie, live: Movie | null) => {
     unsaved.delete(m.id);
     lastAttempt.current = null;
-    heldRef.current = false;
     saver.settle();
     if (live) showForm(fromMovie(live), fromMovie(live));
   };
@@ -147,15 +144,14 @@ export function useTitleSave(movie: Movie | null) {
     const stillHere = () => movieRef.current?.id === m.id;
     const epoch0 = unsavedEpoch(); // a sign-out meanwhile clears drafts; this write must not restore one
     const keep = (edit: UnsavedEdit) => keepDraft(m.id, edit, epoch0);
-    if (discardingRef.current) return 'error'; // the edits are being dropped: send nothing
-    if (heldRef.current) {
-      keep({ form: form0, base: baseRef.current ?? form0, attempt: null, held: true });
-      return 'error'; // waits for Retry
-    }
+    // While Discard reloads, the edits are being dropped: nothing is sent, nothing is kept.
+    const discarding = () => discardingRef.current !== null;
+    if (discarding()) return 'error';
     let lastBase = baseRef.current ?? form0;
     let sending: SaveAttempt<EditForm> | null = null;
 
     const send = async (attempt: SaveAttempt<EditForm>) => {
+      if (discarding()) throw DISCARDING; // left pending: a failed Discard leaves it to replay
       const plan = planSave(attempt.base, attempt.form, m, attempt.now);
       if (!plan.send) {
         unsaved.delete(m.id); // nothing left to write: a reopen must not bring an old edit back
@@ -185,11 +181,16 @@ export function useTitleSave(movie: Movie | null) {
       const expired = await writeAttempts(
         lastAttempt,
         m.id,
-        () => (stillHere() && formRef.current ? { form: formRef.current, base: baseRef.current ?? formRef.current } : null),
+        () =>
+          stillHere() && !discarding() && formRef.current
+            ? { form: formRef.current, base: baseRef.current ?? formRef.current }
+            : null,
         send,
       );
+      if (discarding()) return 'error';
       if (expired && stillHere()) return await expire(m, expired, keep);
     } catch (error) {
+      if (error === DISCARDING) return 'error';
       const failure = failedSave<EditForm>(error, sending);
       if (!failure.replay && lastAttempt.current === sending) lastAttempt.current = null;
       if (failure.keep) {
@@ -204,10 +205,9 @@ export function useTitleSave(movie: Movie | null) {
     return 'done';
   };
 
-  /** The one expiry rule: reload first; newer edits are held for Retry; none, a notice. */
+  /** An expired save: never sent. Reload, then drop it and every edit after it, with a notice. */
   const expire = async (m: Movie, expired: SaveAttempt<EditForm>, keep: (edit: UnsavedEdit) => void): Promise<SaveOutcome> => {
     const f = formRef.current;
-    const newer = f && !sameEdit(f, expired.form) ? { form: f } : null;
     const reloaded = await reloadTitle(m);
     if (reloaded === 'superseded') return 'done'; // still pending: whatever superseded it writes again
     if (reloaded === 'failed') {
@@ -215,19 +215,9 @@ export function useTitleSave(movie: Movie | null) {
       show('error', RELOAD_FAILED, true);
       return 'error'; // the expired save stays pending, so Retry reloads again
     }
-    if (!newer || !reloaded.live) {
-      // nothing after it, or the title is gone (nothing to keep edits for)
-      dropPending(m, reloaded.live);
-      show('idle', reloaded.live ? EXPIRED_DROPPED : null);
-      return 'done';
-    }
-    const rebased = rebaseOnLive(expired.form, newer.form, reloaded.live);
-    lastAttempt.current = null;
-    heldRef.current = true;
-    showForm(rebased.form, rebased.base);
-    keep({ ...rebased, attempt: null, held: true });
-    show('error', EXPIRED_HELD);
-    return 'error';
+    dropPending(m, reloaded.live);
+    show('idle', reloaded.live ? EXPIRED_DROPPED : null);
+    return 'done';
   };
 
   useEffect(() => {
@@ -240,8 +230,8 @@ export function useTitleSave(movie: Movie | null) {
 
   const flush = useCallback(() => saver.flush(), [saver]);
 
-  // Reopened with edits whose save had failed: queue them again (a held draft stays held, and
-  // an expired save reloads the title first: write).
+  // Reopened with edits whose save had failed: queue them again (an expired save reloads the
+  // title first: write).
   useEffect(() => {
     if (initFor && unsaved.has(initFor)) {
       saver.touch();
@@ -268,11 +258,10 @@ export function useTitleSave(movie: Movie | null) {
     setRevision((r) => r + 1);
   };
 
-  /** Sends what failed (held edits too); an expired save reloads the title first. */
+  /** Sends what failed; an expired save reloads the title first. */
   const retrySave = () => {
     supersede();
-    heldRef.current = false;
-    saver.touch(); // a held draft reopened with no edit has nothing marked pending yet
+    saver.touch(); // after a failed reload nothing new is marked pending
     void flush();
   };
 
@@ -281,10 +270,11 @@ export function useTitleSave(movie: Movie | null) {
     const m = movieRef.current;
     if (!m) return;
     supersede();
-    discardingRef.current = true;
+    const op = opRef.current;
+    discardingRef.current = op;
     const reloaded = await reloadTitle(m);
+    if (discardingRef.current === op) discardingRef.current = null; // settled, superseded or not
     if (reloaded === 'superseded') return;
-    discardingRef.current = false;
     if (reloaded === 'failed') return show('error', RELOAD_FAILED, mayHaveSaved);
     dropPending(m, reloaded.live);
     show('idle');

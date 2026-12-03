@@ -97,8 +97,12 @@ export async function writeAttempts<F>(
   }
 }
 
-/** movie_save keeps save ids for a day; a pending save older than this is never replayed. */
-export const ATTEMPT_MAX_AGE_MS = 20 * 60 * 60 * 1000;
+/**
+ * A pending save older than this is never replayed. Must stay below how long movie_save keeps
+ * save ids (30 days: supabase/migrations/20261203120000_movie_saves_retention.sql), or a late
+ * replay would find its id swept and apply twice.
+ */
+export const ATTEMPT_MAX_AGE_MS = 25 * 24 * 60 * 60 * 1000;
 
 export function isStaleAttempt(attempt: { now: string }, nowMs = Date.now()): boolean {
   return !(nowMs - Date.parse(attempt.now) < ATTEMPT_MAX_AGE_MS);

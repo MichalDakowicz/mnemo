@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
 import { fromMovie } from './editForm';
-import { clearUnsavedEdits, keepDraft, noteSignedInUser, sameEdit, unsavedEdits, unsavedEpoch } from './unsavedEdits';
+import { clearUnsavedEdits, keepDraft, noteSignedInUser, unsavedEdits, unsavedEpoch } from './unsavedEdits';
 import type { Movie } from '@/types/movie';
 
 const form = fromMovie({ id: 'm1', title: 'X', type: 'movie', ratings: {}, watchDates: [], episodesWatched: {}, episodeWatchDates: {} } as unknown as Movie);
@@ -38,12 +38,5 @@ describe('noteSignedInUser', () => {
     expect(unsavedEdits.has('m1')).toBe(true);
     noteSignedInUser('b');
     expect(unsavedEdits.has('m1')).toBe(false);
-  });
-});
-
-describe('sameEdit', () => {
-  it('compares forms by content', () => {
-    expect(sameEdit(form, { ...form })).toBe(true);
-    expect(sameEdit(form, { ...form, notes: 'x' })).toBe(false);
   });
 });

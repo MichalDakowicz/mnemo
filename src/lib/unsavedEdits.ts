@@ -7,8 +7,7 @@
 import type { EditForm } from '@/lib/editForm';
 import type { SaveAttempt } from '@/lib/serialSave';
 
-/** `held`: edits made after a save that expired; only Retry sends them (Discard drops them). */
-export type UnsavedEdit = { form: EditForm; base: EditForm; attempt: SaveAttempt<EditForm> | null; held?: boolean };
+export type UnsavedEdit = { form: EditForm; base: EditForm; attempt: SaveAttempt<EditForm> | null };
 
 export const unsavedEdits = new Map<string, UnsavedEdit>();
 
@@ -26,8 +25,6 @@ export const unsavedEpoch = () => epoch;
 export function keepDraft(id: string, edit: UnsavedEdit, since: number) {
   if (epoch === since && signedIn) unsavedEdits.set(id, edit);
 }
-
-export const sameEdit = (a: EditForm, b: EditForm) => a === b || JSON.stringify(a) === JSON.stringify(b);
 
 export function clearUnsavedEdits() {
   unsavedEdits.clear();

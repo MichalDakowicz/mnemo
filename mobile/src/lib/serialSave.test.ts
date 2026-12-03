@@ -204,7 +204,7 @@ describe('writeAttempts', () => {
   });
 
   it('hands back a pending save too old to replay, sends nothing and keeps it pending', async () => {
-    const store = { current: { key: 'm1', form: { v: 1 }, base: { v: 0 }, id: 'old', now: '2026-12-02T12:00:00.000Z' } as SaveAttempt<Edit> | null };
+    const store = { current: { key: 'm1', form: { v: 1 }, base: { v: 0 }, id: 'old', now: '2026-11-01T12:00:00.000Z' } as SaveAttempt<Edit> | null };
     const sent: string[] = [];
     const old = store.current;
     expect(await writeAttempts(store, 'm1', () => ({ form: { v: 2 }, base: { v: 0 } }), async (a) => void sent.push(a.id), T)).toBe(old);
@@ -258,10 +258,10 @@ describe('saveError', () => {
 });
 
 describe('isStaleAttempt', () => {
-  it('is stale past 20 hours, or with no readable clock', () => {
+  it('is stale past 25 days (ids are kept 30), or with no readable clock', () => {
     const now = Date.parse('2026-12-03T12:00:00.000Z');
-    expect(isStaleAttempt({ now: '2026-12-02T17:00:00.000Z' }, now)).toBe(false);
-    expect(isStaleAttempt({ now: '2026-12-02T15:59:00.000Z' }, now)).toBe(true);
+    expect(isStaleAttempt({ now: '2026-11-08T12:01:00.000Z' }, now)).toBe(false);
+    expect(isStaleAttempt({ now: '2026-11-08T11:59:00.000Z' }, now)).toBe(true);
     expect(isStaleAttempt({ now: 'junk' }, now)).toBe(true);
   });
 });

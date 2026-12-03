@@ -1073,11 +1073,21 @@ begin
   assert not exists (select 1 from private.movie_saves where save_id = '22222222-2222-2222-2222-222222222222');
   assert (select count(*) from private.movie_saves where save_id = '11111111-1111-1111-1111-111111111111') = 2;
   assert exists (select 1 from pg_indexes where schemaname = 'private' and indexname = 'movie_saves_created_at_idx');
+  -- 20261203120000_movie_saves_retention: save ids are kept 30 days, everything else 1 day
   insert into private.movie_saves (movie_id, save_id, created_at)
-  select id, '33333333-3333-3333-3333-333333333333', now() - interval '2 days' from public.movies where tmdb_id = 603 limit 1;
+  select m.id, s.id, now() - s.age from public.movies m, (values
+    ('33333333-3333-3333-3333-333333333333'::uuid, interval '31 days'),
+    ('44444444-4444-4444-4444-444444444444'::uuid, interval '29 days'),
+    ('55555555-5555-5555-5555-555555555555'::uuid, interval '2 days')) s(id, age)
+   where m.tmdb_id = 603 and m.user_id = '00000000-0000-0000-0000-00000000000a';
+  insert into private.app_link_budget (key, window_start, n) values ('test:old', now() - interval '2 days', 1);
   perform private.app_link_sweep(10);
   assert not exists (select 1 from private.movie_saves where save_id = '33333333-3333-3333-3333-333333333333');
-  perform tests.ok('movie_saves: ids scoped per movie, empty saves not recorded, created_at indexed, swept');
+  assert exists (select 1 from private.movie_saves where save_id = '44444444-4444-4444-4444-444444444444');
+  assert exists (select 1 from private.movie_saves where save_id = '55555555-5555-5555-5555-555555555555');
+  assert not exists (select 1 from private.app_link_budget where key = 'test:old');
+  delete from private.movie_saves where save_id in ('44444444-4444-4444-4444-444444444444', '55555555-5555-5555-5555-555555555555');
+  perform tests.ok('movie_saves: ids scoped per movie, empty saves not recorded, created_at indexed, kept 30 days (31 swept, 29 kept); other tables still 1 day');
 end $$;
 
 -- removing stamps is one pass: n removes of an instant drop its first n entries, whatever spelling
