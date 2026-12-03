@@ -90,12 +90,16 @@ create table if not exists private.app_link_budget (
 );
 revoke all on private.app_link_budget from public, anon, authenticated;
 
--- movie_save ids already applied, so a retried save is a no-op (swept after a day).
+-- movie_save ids already applied, so a retried save is a no-op (swept after a day). Scoped
+-- to the movie (whose owner movie_save has checked), so one user's ids say nothing about,
+-- and cannot block, another's.
 create table if not exists private.movie_saves (
-  save_id    uuid primary key,
-  movie_id   uuid not null,
-  created_at timestamptz not null default now()
+  movie_id   uuid not null references public.movies (id) on delete cascade,
+  save_id    uuid not null,
+  created_at timestamptz not null default now(),
+  primary key (movie_id, save_id)
 );
+create index if not exists movie_saves_created_at_idx on private.movie_saves (created_at);
 revoke all on private.movie_saves from public, anon, authenticated;
 
 -- When each score (whole title: season null) last changed, from Mnemo or from a link.
@@ -367,8 +371,8 @@ begin
   return found;
 end $$;
 
--- Expired codes and stale counters. pg_cron runs it every 15 minutes where it exists (live);
--- without pg_cron link_start calls it with a small limit instead.
+-- Expired codes, stale counters and old save ids. pg_cron runs it every 15 minutes where it
+-- exists (live); without pg_cron link_start and movie_save call it with a small limit instead.
 create or replace function private.app_link_sweep(p_limit integer)
 returns void language sql security definer set search_path = '' as $$
   delete from public.app_link_codes where code in (
@@ -377,8 +381,8 @@ returns void language sql security definer set search_path = '' as $$
     select user_id from private.app_link_approve_failures where window_start < now() - interval '1 day' limit p_limit);
   delete from private.app_link_budget where key in (
     select key from private.app_link_budget where window_start < now() - interval '1 day' limit p_limit);
-  delete from private.movie_saves where save_id in (
-    select save_id from private.movie_saves where created_at < now() - interval '1 day' limit p_limit);
+  delete from private.movie_saves where (movie_id, save_id) in (
+    select movie_id, save_id from private.movie_saves where created_at < now() - interval '1 day' limit p_limit);
 $$;
 
 -- ---------------------------------------------------------------- triggers
@@ -964,33 +968,36 @@ end $$;
 -- fields come from the merged row, so a watch or rating that arrived from Matro while the
 -- page was open survives an unrelated edit.
 --   p_fields: changed plain columns (snake_case, as toMovieRow names them), plus
---             undated_watches (series: watches with no episode data behind them)
+--             undated_watches when the page changed it (watches with no date behind them)
 --   p_ops:    ratings:          {set: {overall|story|acting|ending|enjoyment: number|null},
 --                                seasons: {"<n>": null | {<field>: number|null}}}
 --             episodes:         {"s1e2": {add: [stamp…], remove: [stamp…]}}
 --             episodes_watched: {"s1e2": true | null}
 --             watch_dates:      {add: [stamp…], remove: [stamp…]}      (films)
--- null removes. Removing a stamp drops one entry with the same instant. Returns {ok, duplicate}.
+-- null removes. Removing a stamp drops one entry with the same instant. Added stamps must lie in
+-- 1900-01-01 .. now() + 1 day; at most 500 stamps per add/remove and 1000 episode keys. The
+-- watch total is derived from the merged log whenever a log op or undated_watches comes in:
+-- dated watches (a film's stamps, a series' full passes) + undated. Returns {ok, duplicate}.
 drop function if exists public.movie_patch_json(uuid, jsonb); -- never applied anywhere
 
 
+-- One pass, each stamp parsed once: removing an instant n times drops its first n entries.
 create or replace function private.app_link_stamp_ops(p_stamps jsonb, p_ops jsonb)
-returns jsonb language plpgsql stable set search_path = '' as $$
-declare
-  v jsonb := p_stamps;
-  x jsonb;
-  i integer;
-begin
-  for x in select * from jsonb_array_elements(coalesce(p_ops -> 'remove', '[]')) loop
-    select min(o - 1) into i from jsonb_array_elements(v) with ordinality t(s, o)
-     where private.app_link_try_ts(s #>> '{}') = private.app_link_try_ts(x #>> '{}');
-    if i is not null then v := v - i; end if;
-  end loop;
+returns jsonb language sql stable set search_path = '' as $$
+  with stamps as (
+    select v, o, private.app_link_try_ts(v #>> '{}') t from jsonb_array_elements(p_stamps) with ordinality x(v, o)),
+  ranked as (
+    select v, o, t, row_number() over (partition by t order by o) rn from stamps),
+  gone as (
+    select private.app_link_try_ts(x #>> '{}') t, count(*) n
+      from jsonb_array_elements(coalesce(p_ops -> 'remove', '[]')) x group by 1)
   -- new stamps are written in one format, whatever spelling the client used
-  return private.app_link_stamps(v || coalesce(
-    (select jsonb_agg(private.app_link_iso(private.app_link_try_ts(a #>> '{}')))
-       from jsonb_array_elements(coalesce(p_ops -> 'add', '[]')) a), '[]'));
-end $$;
+  select private.app_link_stamps(
+    coalesce((select jsonb_agg(r.v order by r.o) from ranked r left join gone g on g.t = r.t
+               where r.rn > coalesce(g.n, 0)), '[]')
+    || coalesce((select jsonb_agg(private.app_link_iso(private.app_link_try_ts(a #>> '{}')))
+                   from jsonb_array_elements(coalesce(p_ops -> 'add', '[]')) a), '[]'))
+$$;
 
 create or replace function public.movie_save(p_movie_id uuid, p_fields jsonb, p_ops jsonb, p_save_id uuid)
 returns jsonb language plpgsql security definer set search_path = '' as $$
@@ -1013,6 +1020,7 @@ declare
   v_log   jsonb;
   v_mir   jsonb;
   v_dates jsonb;
+  v_dated integer;
   v_old   record;
   v_new   record;
   v_undated integer;
@@ -1042,26 +1050,40 @@ begin
                           select 1 from jsonb_each(sn.value) f
                            where f.key <> all (cats) or jsonb_typeof(f.value) not in ('null', 'number')
                               or (jsonb_typeof(f.value) = 'number' and (f.value #>> '{}')::numeric not between 0 and 5))))
+     or (select count(*) from jsonb_object_keys(coalesce(v_ops -> 'episodes', '{}'))) > 1000
+     or (select count(*) from jsonb_object_keys(coalesce(v_ops -> 'episodes_watched', '{}'))) > 1000
      or exists (select 1 from jsonb_each(coalesce(v_ops -> 'episodes', '{}')) f
                  where f.key !~ key_re or jsonb_typeof(f.value) <> 'object'
                     or exists (select 1 from jsonb_each(f.value) o
                                 where o.key not in ('add', 'remove') or jsonb_typeof(o.value) <> 'array'
+                                   or jsonb_array_length(o.value) > 500
                                    or exists (select 1 from jsonb_array_elements(o.value) v
-                                               where jsonb_typeof(v) <> 'string' or private.app_link_try_ts(v #>> '{}') is null)))
+                                               where jsonb_typeof(v) <> 'string' or private.app_link_try_ts(v #>> '{}') is null
+                                                  or (o.key = 'add' and private.app_link_try_ts(v #>> '{}')
+                                                        not between '1900-01-01'::timestamptz and now() + interval '1 day'))))
      or exists (select 1 from jsonb_each(coalesce(v_ops -> 'episodes_watched', '{}')) f
                  where f.key !~ key_re or f.value not in ('true'::jsonb, 'null'::jsonb))
      or exists (select 1 from jsonb_each(coalesce(v_ops -> 'watch_dates', '{}')) f
                  where f.key not in ('add', 'remove') or jsonb_typeof(f.value) <> 'array'
+                    or jsonb_array_length(f.value) > 500
                     or exists (select 1 from jsonb_array_elements(f.value) v
-                                where jsonb_typeof(v) <> 'string' or private.app_link_try_ts(v #>> '{}') is null)) then
+                                where jsonb_typeof(v) <> 'string' or private.app_link_try_ts(v #>> '{}') is null
+                                   or (f.key = 'add' and private.app_link_try_ts(v #>> '{}')
+                                         not between '1900-01-01'::timestamptz and now() + interval '1 day'))) then
     raise exception 'invalid_input';
   end if;
 
   select * into m from public.movies where id = p_movie_id and user_id = v_uid for update;
   if m.id is null then raise exception 'not_found'; end if;
-  insert into private.movie_saves (save_id, movie_id) values (p_save_id, m.id) on conflict (save_id) do nothing;
+  if v_fields = '{}' and v_ops = '{}' then
+    return jsonb_build_object('ok', true, 'duplicate', false); -- nothing to apply, nothing to remember
+  end if;
+  insert into private.movie_saves (movie_id, save_id) values (m.id, p_save_id) on conflict (movie_id, save_id) do nothing;
   if not found then
     return jsonb_build_object('ok', true, 'duplicate', true);
+  end if;
+  if not exists (select 1 from pg_catalog.pg_extension where extname = 'pg_cron') then
+    perform private.app_link_sweep(20);
   end if;
 
   -- history as Mnemo reads it, before any field of this save is applied
@@ -1069,6 +1091,7 @@ begin
   if jsonb_array_length(v_dates) = 0 and m.completed_at is not null then
     v_dates := jsonb_build_array(private.app_link_iso(m.completed_at));
   end if;
+  v_dated := jsonb_array_length(v_dates);
   v_log := private.app_link_episode_log(m.episode_watch_dates);
   v_mir := case when jsonb_typeof(m.episodes_watched) = 'object' then m.episodes_watched else '{}'::jsonb end;
   v_old := private.app_link_show_counts(v_log, v_mir, m.number_of_episodes, m.season_episode_counts);
@@ -1116,17 +1139,22 @@ begin
     v_mir := v_mir || coalesce((select jsonb_object_agg(k, true) from jsonb_object_keys(v_log) k), '{}');
     r.episode_watch_dates := v_log;
     r.episodes_watched := v_mir;
-    if r.type = 'tv' then
-      -- editForm.buildMoviePayload on the merged log: finished when every episode is
-      -- watched, total = full passes + undated watches
-      v_new := private.app_link_show_counts(v_log, v_mir, r.number_of_episodes, r.season_episode_counts);
-      v_undated := coalesce((v_fields ->> 'undated_watches')::integer, greatest(0, m.times_watched - v_old.show_count));
-      if coalesce(r.number_of_episodes, 0) > 0 and v_new.watched_keys >= r.number_of_episodes then
-        r.watched := true; r.in_progress := false; r.in_watchlist := false; r.status := 'Completed';
-        r.completed_at := coalesce(r.completed_at, v_new.pass_end);
-      end if;
-      r.times_watched := case when r.watched then greatest(v_new.show_count + v_undated, 1) else 0 end;
+  end if;
+  if r.type = 'tv' and (v_ops ? 'episodes' or v_ops ? 'episodes_watched' or v_fields ? 'undated_watches') then
+    -- editForm.buildMoviePayload on the merged log: finished when every episode is
+    -- watched, total = full passes + undated watches (the page's, if it changed them)
+    v_new := private.app_link_show_counts(v_log, v_mir, r.number_of_episodes, r.season_episode_counts);
+    v_undated := coalesce((v_fields ->> 'undated_watches')::integer, greatest(0, m.times_watched - v_old.show_count));
+    if coalesce(r.number_of_episodes, 0) > 0 and v_new.watched_keys >= r.number_of_episodes then
+      r.watched := true; r.in_progress := false; r.in_watchlist := false; r.status := 'Completed';
     end if;
+    -- a pass that ends in this save dates the finish, a rewatch too (as link_push_watch does)
+    if r.watched and v_new.show_count > v_old.show_count then
+      r.completed_at := coalesce(v_new.pass_end, r.completed_at);
+    elsif r.watched then
+      r.completed_at := coalesce(r.completed_at, v_new.pass_end);
+    end if;
+    r.times_watched := case when r.watched then greatest(v_new.show_count + v_undated, 1) else 0 end;
   end if;
 
   if v_ops ? 'watch_dates' then
@@ -1135,6 +1163,12 @@ begin
     -- lib/watchDates: completed_at is the latest dated watch
     r.completed_at := case when jsonb_array_length(v_dates) > 0
                            then (v_dates ->> (jsonb_array_length(v_dates) - 1))::timestamptz end;
+  end if;
+  if r.type = 'movie' and (v_ops ? 'watch_dates' or v_fields ? 'undated_watches') then
+    -- lib/watchCounts: total = the merged log's stamps + undated, so a watch Matro logged
+    -- meanwhile is counted and the next save does not trim its stamp
+    v_undated := coalesce((v_fields ->> 'undated_watches')::integer, greatest(0, m.times_watched - v_dated));
+    r.times_watched := case when r.watched then greatest(jsonb_array_length(v_dates) + v_undated, 1) else 0 end;
   end if;
 
   update public.movies set

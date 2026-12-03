@@ -52,3 +52,11 @@ describe('moviePatch, removed season', () => {
     });
   });
 });
+
+describe('moviePatch, first score on a season', () => {
+  it('sends only the field rated, not zeros over the rest', () => {
+    const before = { ratings: { overall: 0, seasons: {} } };
+    const after = { ratings: { overall: 0, seasons: { 3: { overall: 0, story: 4, acting: 0, ending: 0, enjoyment: 0 } } } };
+    expect(moviePatch(before, after)).toEqual({ ratings: { seasons: { 3: { story: 4 } } } });
+  });
+});

@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
-import { saveId, serialSaver, type SaveOutcome } from './serialSave';
+import { saveAttempt, saveId, serialSaver, type SaveOutcome } from './serialSave';
 
 function deferred() {
   let resolve!: (v: SaveOutcome) => void;
@@ -101,5 +101,60 @@ describe('serialSaver, flush during a write', () => {
 describe('saveId', () => {
   it('looks like a uuid', () => {
     expect(saveId()).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/);
+  });
+});
+
+describe('serialSaver, touch right after a flush', () => {
+  it('writes a change made right after an empty flush instead of handing back a finished loop', async () => {
+    let calls = 0;
+    const saver = serialSaver(async () => {
+      calls += 1;
+      return 'done';
+    });
+    const empty = saver.flush();
+    saver.touch();
+    await saver.flush();
+    await empty;
+    expect(calls).toBe(1);
+    expect(saver.pending()).toBe(false);
+  });
+
+  it('starts a new loop for a change made right after the last write landed', async () => {
+    let calls = 0;
+    const saver = serialSaver(async () => {
+      calls += 1;
+      return 'done';
+    });
+    saver.touch();
+    const first = saver.flush();
+    await first;
+    saver.touch();
+    const second = saver.flush();
+    expect(second).not.toBe(first);
+    await second;
+    expect(calls).toBe(2);
+  });
+});
+
+describe('saveAttempt', () => {
+  const form = { a: 1 };
+  const base = { a: 0 };
+  it('reuses the id and the clock while the same edit is retried', () => {
+    const first = saveAttempt(null, 'm1', form, base, () => 'T1');
+    const retry = saveAttempt(first, 'm1', form, base, () => 'T2');
+    expect(retry).toBe(first);
+    expect(retry.now).toBe('T1');
+  });
+
+  it('takes a new id and clock once the form, the base or the title changes', () => {
+    const first = saveAttempt(null, 'm1', form, base, () => 'T1');
+    for (const next of [
+      saveAttempt(first, 'm1', { a: 2 }, base, () => 'T2'),
+      saveAttempt(first, 'm1', form, { a: 1 }, () => 'T2'),
+      saveAttempt(first, 'm2', form, base, () => 'T2'),
+    ]) {
+      expect(next.id).not.toBe(first.id);
+      expect(next.now).toBe('T2');
+    }
   });
 });

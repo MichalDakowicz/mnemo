@@ -1056,6 +1056,125 @@ begin
   perform tests.ok('movie_save validates fields and ops, acts only on the caller''s own rows, and is not open to anon');
 end $$;
 
+-- ------------------------------------------------------------ movie_save (round 4)
+
+-- save ids are scoped to the movie: A's id neither blocks nor reveals anything to B
+do $$
+declare idb uuid := (select id from public.movies where user_id = '00000000-0000-0000-0000-00000000000b');
+begin
+  perform tests.as_user('00000000-0000-0000-0000-00000000000b');
+  assert public.movie_save(idb, '{"notes": "b note"}', '{}', '11111111-1111-1111-1111-111111111111') ->> 'duplicate' = 'false';
+  assert (select notes from public.movies where id = idb) = 'b note';
+  -- an empty save applies nothing and leaves no id behind
+  assert public.movie_save(idb, '{}', '{}', '22222222-2222-2222-2222-222222222222') = '{"ok": true, "duplicate": false}';
+end $$;
+do $$
+begin
+  assert not exists (select 1 from private.movie_saves where save_id = '22222222-2222-2222-2222-222222222222');
+  assert (select count(*) from private.movie_saves where save_id = '11111111-1111-1111-1111-111111111111') = 2;
+  assert exists (select 1 from pg_indexes where schemaname = 'private' and indexname = 'movie_saves_created_at_idx');
+  insert into private.movie_saves (movie_id, save_id, created_at)
+  select id, '33333333-3333-3333-3333-333333333333', now() - interval '2 days' from public.movies where tmdb_id = 603 limit 1;
+  perform private.app_link_sweep(10);
+  assert not exists (select 1 from private.movie_saves where save_id = '33333333-3333-3333-3333-333333333333');
+  perform tests.ok('movie_saves: ids scoped per movie, empty saves not recorded, created_at indexed, swept');
+end $$;
+
+-- removing stamps is one pass: n removes of an instant drop its first n entries, whatever spelling
+do $$
+declare v jsonb := '["2026-01-01T00:00:00.000Z", "2026-01-01T01:00:00+01:00", "2026-02-01T00:00:00.000Z"]';
+begin
+  assert jsonb_array_length(private.app_link_stamp_ops(v, '{"remove": ["2026-01-01T00:00:00Z"]}')) = 2;
+  assert private.app_link_stamp_ops(v, '{"remove": ["2026-01-01T00:00:00Z", "2026-01-01T00:00:00Z", "2026-01-01T00:00:00Z"]}')
+         = '["2026-02-01T00:00:00.000Z"]';
+  assert private.app_link_stamp_ops(v, '{"remove": ["2026-03-01T00:00:00Z"], "add": ["2026-01-15T00:00:00Z"]}') ->> 2
+         = '2026-01-15T00:00:00.000Z';
+  perform tests.ok('stamp ops: single-pass removal by instant, counting repeats; adds in canonical ISO');
+end $$;
+
+-- a film: Matro logs a watch while the page is open; the page's stale total must not undercount
+insert into public.movies (user_id, tmdb_id, type, title, watched, in_watchlist, status, times_watched, watch_dates, added_at) values
+  ('00000000-0000-0000-0000-00000000000a', 1420, 'movie', 'Film Merge', true, false, 'Completed', 1,
+   '["2026-11-01T10:00:00.000Z"]', now() - interval '30 days');
+do $$
+begin
+  set local role anon;
+  perform public.link_push_watch(tests.get('tokenA'),
+    '[{"event_id": "e90", "tmdb_id": 1420, "type": "movie", "watched_at": "2026-11-05T10:00:00Z"}]');
+end $$;
+do $$
+declare id1420 uuid := (select id from public.movies where tmdb_id = 1420);
+begin
+  perform tests.as_user('00000000-0000-0000-0000-00000000000a');
+  -- the page still thinks 1 watch: the stepper goes to 2, one stamp added
+  perform public.movie_save(id1420, '{"times_watched": 2, "completed_at": "2026-12-01T10:00:00.000Z"}',
+                            '{"watch_dates": {"add": ["2026-12-01T10:00:00.000Z"]}}', gen_random_uuid());
+  assert (select times_watched = 3 and jsonb_array_length(watch_dates) = 3 from public.movies where id = id1420),
+         (select times_watched || ' ' || watch_dates::text from public.movies where id = id1420);
+  -- an undated watch, sent with a stale total: the total follows the log + undated
+  perform public.movie_save(id1420, '{"times_watched": 3, "undated_watches": 1}', '{}', gen_random_uuid());
+  assert (select times_watched from public.movies where id = id1420) = 4;
+  -- a stamp removed without touching undated: the stored undated (4 - 3 = 1) survives
+  perform public.movie_save(id1420, '{"times_watched": 1}', '{"watch_dates": {"remove": ["2026-12-01T10:00:00.000Z"]}}', gen_random_uuid());
+  assert (select times_watched = 3 and completed_at = '2026-11-05T10:00:00Z' from public.movies where id = id1420),
+         (select times_watched || ' ' || completed_at from public.movies where id = id1420);
+  perform tests.ok('film: times_watched = merged stamps + undated, whatever total the page sent');
+end $$;
+
+-- a series: undated alone re-derives the total; a rewatch pass re-dates the finish
+insert into public.movies (user_id, tmdb_id, type, title, number_of_episodes, watched, in_watchlist, status, times_watched,
+                           completed_at, episode_watch_dates, episodes_watched, added_at) values
+  ('00000000-0000-0000-0000-00000000000a', 1421, 'tv', 'Rewatch Show', 2, true, false, 'Completed', 2, '2026-01-02T10:00:00Z',
+   '{"s1e1": ["2026-01-01T10:00:00.000Z"], "s1e2": ["2026-01-02T10:00:00.000Z"]}', '{"s1e1": true, "s1e2": true}',
+   now() - interval '30 days');
+do $$
+declare id1421 uuid := (select id from public.movies where tmdb_id = 1421);
+begin
+  perform tests.as_user('00000000-0000-0000-0000-00000000000a');
+  perform public.movie_save(id1421, '{"undated_watches": 2}', '{}', gen_random_uuid());
+  assert (select times_watched = 3 and completed_at = '2026-01-02T10:00:00Z' from public.movies where id = id1421),
+         (select times_watched || ' ' || completed_at from public.movies where id = id1421);
+  perform public.movie_save(id1421, '{}', '{"episodes": {"s1e1": {"add": ["2026-12-01T10:00:00.000Z"]},
+                                                         "s1e2": {"add": ["2026-12-02T10:00:00.000Z"]}}}', gen_random_uuid());
+  assert (select times_watched = 4 and completed_at = '2026-12-02T10:00:00Z' from public.movies where id = id1421),
+         (select times_watched || ' ' || completed_at from public.movies where id = id1421);
+  perform tests.ok('series: undated alone re-derives the total; a completed rewatch pass moves completed_at');
+end $$;
+
+-- bounds: op counts, and added stamps between 1900 and tomorrow (removes may name any instant)
+do $$
+declare
+  id1420 uuid := (select id from public.movies where tmdb_id = 1420);
+  bad jsonb;
+  bads jsonb[] := array[
+    '{"watch_dates": {"add": ["1899-12-31T00:00:00Z"]}}', '{"watch_dates": {"add": ["2026-01-01 BC"]}}',
+    '{"watch_dates": {"add": ["12026-01-01T00:00:00Z"]}}',
+    jsonb_build_object('watch_dates', jsonb_build_object('add', jsonb_build_array(private.app_link_iso(now() + interval '2 days')))),
+    jsonb_build_object('watch_dates', jsonb_build_object('remove', (select jsonb_agg('2026-01-01T00:00:00Z'::text) from generate_series(1, 501)))),
+    jsonb_build_object('episodes', jsonb_build_object('s1e1', jsonb_build_object('add',
+      (select jsonb_agg('2026-01-01T00:00:00Z'::text) from generate_series(1, 501))))),
+    jsonb_build_object('episodes_watched', (select jsonb_object_agg('s1e' || g, true) from generate_series(1, 1001) g)),
+    jsonb_build_object('episodes', (select jsonb_object_agg('s1e' || g, '{}'::jsonb) from generate_series(1, 1001) g))];
+begin
+  perform tests.as_user('00000000-0000-0000-0000-00000000000a');
+  foreach bad in array bads
+  loop
+    begin perform public.movie_save(id1420, '{}', bad, gen_random_uuid()); raise exception 'no error: %', left(bad::text, 80);
+    exception when others then assert sqlerrm = 'invalid_input', sqlerrm || ' ' || left(bad::text, 80); end;
+  end loop;
+  perform public.movie_save(id1420, '{}', '{"watch_dates": {"remove": ["1800-01-01T00:00:00Z"]}}', gen_random_uuid());
+  perform tests.ok('movie_save bounds op counts and added stamp dates');
+end $$;
+
+do $$
+declare ids uuid[] := array(select id from public.movies where tmdb_id in (1420, 1421));
+begin
+  assert (select count(*) from private.movie_saves where movie_id = any (ids)) > 0;
+  delete from public.movies where id = any (ids);
+  assert (select count(*) from private.movie_saves where movie_id = any (ids)) = 0;
+  perform tests.ok('a deleted title takes its save ids with it');
+end $$;
+
 -- round 3: 4 - a push that only moves the rating clock still shows up in the next pull
 do $$
 declare r jsonb;

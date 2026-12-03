@@ -5,6 +5,7 @@ import {
   fromMovie,
   recalcOverall,
   recalcSeasonsAverage,
+  undatedChange,
   type EditForm,
 } from './editForm';
 import { stepUndatedWatches } from '@/lib/watchCounts';
@@ -519,5 +520,13 @@ describe('recalcSeasonsAverage', () => {
         3: { overall: 0, story: 0, acting: 0, ending: 0, enjoyment: 0 },
       }),
     ).toBe(4.5);
+  });
+});
+
+describe('undatedChange', () => {
+  it('is sent only when the edit changed the undated count', () => {
+    const base = fromMovie({ ...BASE_MOVIE, watched: true, timesWatched: 2, completedAt: null });
+    expect(undatedChange(base, { ...base, notes: 'x' })).toBeUndefined();
+    expect(undatedChange(base, { ...base, status: { ...base.status, undatedWatches: 3 } })).toEqual({ undated_watches: 3 });
   });
 });

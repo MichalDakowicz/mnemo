@@ -7,6 +7,7 @@ import {
   fromMovie,
   recalcOverall,
   recalcSeasonsAverage,
+  undatedChange,
   type EditForm,
   type SeasonRating,
 } from '@/lib/editForm';
@@ -18,7 +19,7 @@ import {
   unlogEpisodeWatch,
   type EpisodeWatchLog,
 } from '@/lib/episodes';
-import { saveId, serialSaver, type SaveOutcome } from '@/lib/serialSave';
+import { saveAttempt, serialSaver, type SaveAttempt, type SaveOutcome } from '@/lib/serialSave';
 import { pickStatus, type StatusKey } from '@/lib/titleStatus';
 import type { Movie } from '@/types/movie';
 
@@ -26,8 +27,9 @@ export type SaveState = 'idle' | 'saving' | 'saved' | 'error';
 
 // Edits whose save failed, by title, so leaving the page and coming back (or the write that
 // failed after the page closed) does not lose them: the page reopens with them and retries.
-// shortcut: lives as long as the tab/app process, not across reloads; persist it if that bites.
-const unsaved = new Map<string, { form: EditForm; base: EditForm }>();
+// The failed attempt goes with them, so the retry reuses its save id (a lost answer is not
+// applied twice). shortcut: lives as long as the tab/app process, not across reloads; persist it if that bites.
+const unsaved = new Map<string, { form: EditForm; base: EditForm; attempt: SaveAttempt<EditForm> | null }>();
 type RatingKey = 'overall' | 'story' | 'acting' | 'ending' | 'enjoyment';
 
 const SAVE_DELAY_MS = 700;
@@ -62,11 +64,22 @@ export function useTitleForm(movie: Movie | null) {
     setBase(null);
   }
 
+  // The refs are what writes read, and are ahead of state: commit and a finished write set them
+  // at once (a write can run before the next render's effects). They take state over only when
+  // a title is (re)loaded.
   const formRef = useRef(form);
   const baseRef = useRef(base);
+  const refsFor = useRef(initFor);
   const movieRef = useRef(movie);
   const updateRef = useRef(updateMovie);
-  const lastAttempt = useRef<{ body: string; id: string } | null>(null);
+  const lastAttempt = useRef<SaveAttempt<EditForm> | null>(null);
+  const syncRefs = () => {
+    if (refsFor.current === initFor) return;
+    refsFor.current = initFor;
+    formRef.current = form;
+    baseRef.current = base;
+    lastAttempt.current = (initFor && unsaved.get(initFor)?.attempt) || null;
+  };
   // One save at a time per title; edits made while one is out are written right after it.
   // The queue calls whichever `write` the latest render handed it (setWrite, in the effect).
   const [{ saver, setWrite }] = useState(() => {
@@ -79,16 +92,22 @@ export function useTitleForm(movie: Movie | null) {
     };
   });
 
-  /** One write: what changed since the last save, JSON edits merged server-side (movie_patch_json). */
+  /** One write: what changed since the last save, JSON edits merged server-side (movie_save). */
   const write = async (): Promise<SaveOutcome> => {
     const f = formRef.current;
     const m = movieRef.current;
     if (!f || !m) return 'done';
-    const result = changedPayload(baseRef.current ?? f, f, m, new Date().toISOString());
+    const b = baseRef.current ?? f;
+    // A retry of the same edit reuses its id and its clock, so the body is the same and a save
+    // whose answer was lost is not applied twice.
+    const attempt = saveAttempt(lastAttempt.current, m.id, f, b);
+    lastAttempt.current = attempt;
+    const result = changedPayload(b, f, m, attempt.now);
     // Radar's Save deletes a film left with no status; a click-to-save page must never do that.
     if (result.remove) return 'done';
     const u = result.updates;
-    if (Object.keys(u).length === 0) {
+    const fields = undatedChange(b, f);
+    if (Object.keys(u).length === 0 && !fields) {
       setSaveState('saved');
       return 'done';
     }
@@ -100,19 +119,19 @@ export function useTitleForm(movie: Movie | null) {
       moved('inWatchlist') ||
       ('ratings' in u && (u.ratings?.overall ?? 0) !== (m.ratings.overall ?? 0));
     setSaveState('saving');
+    // The page may have moved on to another row (this one deleted as a duplicate) meanwhile:
+    // then this write's outcome belongs to `m` alone and must not touch the new row's form.
+    const stillHere = () => movieRef.current?.id === m.id;
     try {
-      // A retry of the same payload reuses its id, so a save whose answer was lost is not applied twice.
-      const fields = f.type === 'tv' ? { undated_watches: f.status.undatedWatches ?? 0 } : undefined;
-      const body = JSON.stringify([m.id, u, result.patch, fields]);
-      if (lastAttempt.current?.body !== body) lastAttempt.current = { body, id: saveId() };
-      await updateRef.current(m.id, u, { silent: !meaningful, save: { id: lastAttempt.current.id, ops: result.patch, fields } });
+      await updateRef.current(m.id, u, { silent: !meaningful, save: { id: attempt.id, ops: result.patch, fields } });
     } catch {
-      unsaved.set(m.id, { form: formRef.current ?? f, base: baseRef.current ?? f });
-      setSaveState('error');
+      unsaved.set(m.id, stillHere() ? { form: formRef.current ?? f, base: baseRef.current ?? b, attempt } : { form: f, base: b, attempt });
+      if (stillHere()) setSaveState('error');
       return 'error';
     }
-    lastAttempt.current = null;
+    if (lastAttempt.current === attempt) lastAttempt.current = null;
     unsaved.delete(m.id);
+    if (!stillHere()) return 'done';
     // The dates this save made up (a new watch, a finish) are now real: fold them into the
     // form and the base, so the next save neither re-stamps nor re-sends them.
     const saved: EditForm = {
@@ -131,8 +150,7 @@ export function useTitleForm(movie: Movie | null) {
   };
 
   useEffect(() => {
-    formRef.current = form;
-    baseRef.current = base;
+    syncRefs();
     movieRef.current = movie;
     updateRef.current = updateMovie;
     setWrite(write);
@@ -156,14 +174,15 @@ export function useTitleForm(movie: Movie | null) {
   // Leaving the page writes whatever is still waiting.
   useEffect(() => () => void flush(), [flush]);
 
-  const commit = useCallback(
-    (fn: (f: EditForm) => EditForm) => {
-      setForm((f) => (f ? fn(f) : f));
-      saver.touch();
-      setRevision((r) => r + 1);
-    },
-    [saver],
-  );
+  const commit = (fn: (f: EditForm) => EditForm) => {
+    syncRefs();
+    if (!formRef.current) return;
+    const next = fn(formRef.current);
+    formRef.current = next; // before touch: a write already in flight loops and must see this edit
+    setForm(next);
+    saver.touch();
+    setRevision((r) => r + 1);
+  };
   const update = (patch: Partial<EditForm>) => commit((f) => ({ ...f, ...patch }));
 
   const setStatus = (key: StatusKey) => commit((f) => ({ ...f, status: pickStatus(f.status, key) }));

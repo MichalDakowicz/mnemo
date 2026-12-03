@@ -16,6 +16,8 @@ export type MoviePatch = {
 export const PATCHED_COLUMNS = ['ratings', 'episode_watch_dates', 'episodes_watched', 'watch_dates'] as const;
 
 const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
+// A season with no scores yet reads as all zeros (unrated), as the form fills it.
+const UNRATED_SEASON = { overall: 0, story: 0, acting: 0, ending: 0, enjoyment: 0 };
 
 function changedKeys<T>(before: Record<string, T> | undefined, after: Record<string, T> | undefined): string[] {
   const keys = new Set([...Object.keys(before ?? {}), ...Object.keys(after ?? {})]);
@@ -48,7 +50,8 @@ export function moviePatch(prior: Partial<Movie>, next: Partial<Movie>): MoviePa
     const as = afterSeasons as Record<string, Record<string, number>> | undefined;
     for (const k of changedKeys(bs, as)) {
       const fields: Record<string, number | null> = {};
-      for (const f of changedKeys(bs?.[k], as?.[k])) fields[f] = typeof as?.[k]?.[f] === 'number' ? as[k][f] : null;
+      // diffed against zeros when new, so only the touched field goes and a score from Matro stays
+      for (const f of changedKeys(bs?.[k] ?? UNRATED_SEASON, as?.[k])) fields[f] = typeof as?.[k]?.[f] === 'number' ? as[k][f] : null;
       (ratings.seasons ??= {})[k] = as?.[k] ? fields : null;
     }
     if (ratings.set || ratings.seasons) patch.ratings = ratings;

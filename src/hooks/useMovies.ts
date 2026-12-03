@@ -87,7 +87,11 @@ export function useMovies() {
     updates: Partial<Movie>,
     options: { silent?: boolean; save?: { id: string; ops: MoviePatch | null; fields?: Record<string, unknown> } } = {},
   ) => {
-    if (!user) return;
+    if (!user) {
+      // the title form counts a return as saved; signed out, its edit must stay unsaved
+      if (options.save) throw new Error('not_authenticated');
+      return;
+    }
 
     const currentMovie = query.data?.find((m) => m.id === movieId);
     const row: Record<string, unknown> = stripUndefined(toMovieRow(updates));

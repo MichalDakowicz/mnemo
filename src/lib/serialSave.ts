@@ -21,10 +21,14 @@ export function serialSaver(write: () => Promise<SaveOutcome>): SerialSaver {
   let running: Promise<void> | null = null;
 
   const loop = async () => {
-    while (saved !== revision) {
-      const target = revision;
-      if ((await write()) === 'error') return;
-      saved = Math.max(saved, target);
+    try {
+      while (saved !== revision) {
+        const target = revision;
+        if ((await write()) === 'error') return;
+        saved = Math.max(saved, target);
+      }
+    } finally {
+      running = null; // in the same tick as the last check, so a touch right after starts a new loop
     }
   };
 
@@ -34,10 +38,10 @@ export function serialSaver(write: () => Promise<SaveOutcome>): SerialSaver {
     },
     // A flush asked for during a write waits for that loop, which also writes anything newer.
     flush() {
-      // cleared in a later microtask, so an empty loop cannot clear it before it is set
-      running ??= loop().finally(() => {
-        running = null;
-      });
+      if (running) return running;
+      // nothing waits: no loop, so the loop's first step is always an await and `running` is set first
+      if (saved === revision) return Promise.resolve();
+      running = loop();
       return running;
     },
     settle() {
@@ -47,11 +51,26 @@ export function serialSaver(write: () => Promise<SaveOutcome>): SerialSaver {
   };
 }
 
-/** An id for one save attempt (movie_save is idempotent per id). Unique, not secret. */
+/**
+ * An id for one save attempt (movie_save is idempotent per id). The server scopes ids to the
+ * title, whose owner it checks, so it only has to be unique among one title's saves, not secret.
+ */
 export function saveId(): string {
   if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') return crypto.randomUUID();
   return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, (c) => {
     const r = (Math.random() * 16) | 0;
     return (c === 'x' ? r : (r & 0x3) | 0x8).toString(16);
   });
+}
+
+/** A save's id and clock, with the edit they were made for. */
+export type SaveAttempt<F> = { key: string; form: F; base: F; id: string; now: string };
+
+/**
+ * The attempt for writing `form` over `base` on title `key`: the previous one while it is the
+ * same edit (a retry), else a new id and clock. Same id and same clock make the same request.
+ */
+export function saveAttempt<F>(prev: SaveAttempt<F> | null, key: string, form: F, base: F, now = () => new Date().toISOString()): SaveAttempt<F> {
+  if (prev && prev.key === key && prev.form === form && prev.base === base) return prev;
+  return { key, form, base, id: saveId(), now: now() };
 }
