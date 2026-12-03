@@ -180,6 +180,7 @@ describe('metadataPatch', () => {
       availability: [],
       productionCompanies: [],
       number_of_seasons: null,
+      runtime: 0,
     });
     expect(patch.title).toBeUndefined();
     expect(patch.coverUrl).toBeUndefined();
@@ -188,5 +189,6 @@ describe('metadataPatch', () => {
     expect(patch.availability).toBeUndefined();
     expect(patch.productionCompanies).toBeUndefined();
     expect(patch.numberOfSeasons).toBeUndefined();
+    expect(patch.runtime).toBeUndefined();
   });
 });

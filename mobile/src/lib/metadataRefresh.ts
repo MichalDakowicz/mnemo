@@ -130,7 +130,7 @@ export function metadataPatch(fresh: MediaMetadata): Partial<Movie> {
     director: fresh.director,
     cast: fresh.cast,
     overview: fresh.overview,
-    runtime: fresh.runtime,
+    runtime: fresh.runtime || undefined,
     voteAverage: fresh.voteAverage,
     voteCount: fresh.voteCount,
     imdbId: fresh.imdbId || undefined,
