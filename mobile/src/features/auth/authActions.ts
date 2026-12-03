@@ -1,85 +1,114 @@
 import * as Linking from 'expo-linking';
+import { uuid } from 'expo-modules-core';
 import * as WebBrowser from 'expo-web-browser';
 
-import { oauthCodeFromUrl } from '@/lib/deepLink';
+import { parseAuthCallbackUrl } from '@/lib/deepLink';
 import { createOAuthExchanger } from '@/lib/oauthExchange';
 import { supabase } from '@/lib/supabase';
 
-import { forgetLinkCode, rememberLinkCode } from './linkReturn';
+import { forgetLinkCode, rememberLinkCode, takeLinkCode } from './linkReturn';
+import { claimOAuthAttempt, clearOAuthAttempt, rememberOAuthAttempt } from './oauthAttempt';
 
 WebBrowser.maybeCompleteAuthSession();
 
+let oauthError: string | null = null;
+const errorListeners = new Set<() => void>();
+
+function setOAuthError(message: string | null) {
+  if (oauthError === message) return;
+  oauthError = message;
+  for (const listener of errorListeners) listener();
+}
+
+export const clearOAuthError = () => setOAuthError(null);
+export const getOAuthError = () => oauthError;
+export function subscribeOAuthError(listener: () => void) {
+  errorListeners.add(listener);
+  return () => { errorListeners.delete(listener); };
+}
+
 const exchanger = createOAuthExchanger({
-  exchange: (code) => supabase.auth.exchangeCodeForSession(code),
-  onFailure: forgetLinkCode,
+  exchange: async (code) => {
+    const result = await supabase.auth.exchangeCodeForSession(code);
+    if (!result.error) clearOAuthError();
+    return result;
+  },
 });
 
-// Set while a Google sign-in this app started may still come back: a mnemo://auth-callback
-// that arrives otherwise came from another app and is ignored (useOAuthCallback).
-let googlePendingUntil = 0;
-// The failure of a callback handled before the sign-in screen was showing, shown there once.
-let oauthError: string | null = null;
+let callbackAttempt: string | null = null;
+let generation = 0;
 
-export const isGoogleSignInPending = () => Date.now() < googlePendingUntil;
-export const rememberOAuthError = (message: string) => {
-  oauthError = message;
-};
-export const takeOAuthError = () => {
-  const message = oauthError;
-  oauthError = null;
-  return message;
-};
-
-export async function exchangeOAuthCode(code: string) {
-  const result = await exchanger.exchange(code);
-  if (result.ok) googlePendingUntil = 0;
-  return result;
+async function resetOAuth() {
+  generation++;
+  callbackAttempt = null;
+  exchanger.clearSuccess();
+  clearOAuthError();
+  await clearOAuthAttempt();
 }
-export const isOAuthExchangeInFlight = exchanger.isInFlight;
-export const waitForOAuthExchange = exchanger.waitForInFlight;
-export const consumeOAuthSuccess = exchanger.consumeSuccess;
-export const clearOAuthSuccess = exchanger.clearSuccess;
 
-/**
- * Google OAuth against Mnemo's Supabase project, in the system browser. Returns to
- * `mnemo://auth-callback` (add it to Supabase's redirect allowlist) with a PKCE code.
- */
-export async function signInWithGoogle() {
-  clearOAuthSuccess();
-  googlePendingUntil = Date.now() + 10 * 60_000;
-  await rememberLinkCode();
-  const redirectTo = Linking.createURL('auth-callback');
-  const { data, error } = await supabase.auth.signInWithOAuth({
-    provider: 'google',
-    options: { redirectTo, skipBrowserRedirect: true },
-  });
-  if (error) {
-    await forgetLinkCode();
-    throw error;
-  }
-  let result: WebBrowser.WebBrowserAuthSessionResult;
-  try {
-    result = await WebBrowser.openAuthSessionAsync(data.url, redirectTo);
-  } catch (err) {
-    await forgetLinkCode();
-    throw err;
-  }
-  if (result.type !== 'success') {
-    await forgetLinkCode();
+/** Both Linking and the browser result must claim the nonce before touching PKCE or the link code. */
+export async function handleOAuthCallback(url: string | null) {
+  const callback = parseAuthCallbackUrl(url);
+  const attempt = callback?.attempt;
+  if (!attempt) return;
+  const startedIn = generation;
+  const claimed = await claimOAuthAttempt(attempt).catch(() => false);
+  if (!claimed || generation !== startedIn) return;
+  callbackAttempt = attempt;
+
+  if (callback.error || !callback.code) {
+    await forgetLinkCode(attempt);
+    if (callbackAttempt === attempt) setOAuthError(callback.error ?? 'Google sign-in did not return a code');
     return;
   }
-  const code = oauthCodeFromUrl(result.url);
-  if (!code) {
-    await forgetLinkCode();
-    throw new Error('Google sign-in did not return a code');
+
+  const result = await exchanger.exchange(callback.code);
+  if (result.ok || callbackAttempt !== attempt) return;
+  if (!result.timedOut) await forgetLinkCode(attempt);
+  if (callbackAttempt === attempt) setOAuthError(result.error.message);
+}
+
+export async function takeOAuthLinkCode(attempt: string | undefined) {
+  if (!attempt || attempt !== callbackAttempt) return null;
+  await exchanger.waitForInFlight();
+  if (attempt !== callbackAttempt || !exchanger.consumeSuccess()) return null;
+  callbackAttempt = null;
+  return takeLinkCode(attempt);
+}
+
+/** Google OAuth against Mnemo's Supabase project in the system browser. */
+export async function signInWithGoogle() {
+  await resetOAuth();
+  const attempt = uuid.v4();
+  let result: WebBrowser.WebBrowserAuthSessionResult;
+  try {
+    await rememberLinkCode(attempt);
+    await rememberOAuthAttempt(attempt);
+    // GoTrue's mobile redirect allow-list must accept this query (e.g. mnemo://auth-callback\?attempt=*).
+    const redirectTo = Linking.createURL('auth-callback', { queryParams: { attempt } });
+    const { data, error } = await supabase.auth.signInWithOAuth({
+      provider: 'google',
+      options: { redirectTo, skipBrowserRedirect: true },
+    });
+    if (error) throw error;
+    result = await WebBrowser.openAuthSessionAsync(data.url, redirectTo);
+  } catch (error) {
+    await clearOAuthAttempt(attempt).catch(() => {});
+    await forgetLinkCode(attempt);
+    throw error;
   }
-  const res = await exchangeOAuthCode(code);
-  if (!res.ok) throw res.error;
+
+  if (result.type === 'success') {
+    await handleOAuthCallback(result.url);
+  } else if (result.type !== 'dismiss') {
+    await clearOAuthAttempt(attempt);
+    await forgetLinkCode(attempt);
+  }
+  // Android can report dismiss before Linking delivers the callback. Keep both records until then.
 }
 
 export async function signInWithEmail(email: string, password: string) {
-  clearOAuthSuccess();
-  googlePendingUntil = 0;
+  await resetOAuth();
   await forgetLinkCode(); // email sign-in stays on the same screen; nothing to carry over
   const { error } = await supabase.auth.signInWithPassword({ email, password });
   if (error) throw error;
@@ -87,8 +116,7 @@ export async function signInWithEmail(email: string, password: string) {
 
 /** Ends this device's session only; other devices stay signed in. */
 export async function signOut() {
-  clearOAuthSuccess();
-  googlePendingUntil = 0;
+  await resetOAuth();
   await forgetLinkCode();
   const { error } = await supabase.auth.signOut({ scope: 'local' });
   if (error) throw error;

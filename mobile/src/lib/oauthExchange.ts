@@ -1,4 +1,4 @@
-export type OAuthExchangeResult = { ok: true } | { ok: false; error: Error };
+export type OAuthExchangeResult = { ok: true } | { ok: false; error: Error; timedOut?: true };
 
 type ExchangeFn = (code: string) => Promise<{ error: { message: string } | null }>;
 
@@ -28,7 +28,7 @@ function toError(err: unknown): Error {
 export function createOAuthExchanger(deps: {
   exchange: ExchangeFn;
   onFailure?: () => void | Promise<void>;
-  /** A hung exchange fails after this long instead of holding the app (default 15 s). */
+  /** Stops waiting after this long without cancelling the exchange (default 15 s). */
   timeoutMs?: number;
   now?: () => number;
 }): OAuthExchanger {
@@ -38,6 +38,7 @@ export function createOAuthExchanger(deps: {
   const now = deps.now ?? Date.now;
   let active: Promise<unknown> | null = null;
   let succeededAt: number | null = null;
+  let generation = 0;
 
   const notifyFailure = async () => {
     try {
@@ -47,23 +48,17 @@ export function createOAuthExchanger(deps: {
     }
   };
 
-  const run = async (code: string): Promise<OAuthExchangeResult> => {
+  const settle = async (code: string, startedIn: number): Promise<OAuthExchangeResult> => {
     try {
-      let timer: ReturnType<typeof setTimeout> | undefined;
-      const timeout = new Promise<never>((_, reject) => {
-        timer = setTimeout(() => reject(new Error('Sign-in took too long. Try again.')), timeoutMs);
-      });
-      const { error } = await Promise.race([deps.exchange(code), timeout]).finally(() => clearTimeout(timer));
-      if (error) {
-        succeededAt = null;
-        await notifyFailure();
-        return { ok: false, error: toError(error) };
-      }
-      succeededAt = now();
+      const { error } = await deps.exchange(code);
+      if (error) throw toError(error);
+      if (generation === startedIn) succeededAt = now();
       return { ok: true };
     } catch (err) {
-      succeededAt = null;
-      await notifyFailure();
+      if (generation === startedIn) {
+        succeededAt = null;
+        await notifyFailure();
+      }
       return { ok: false, error: toError(err) };
     } finally {
       inFlight.delete(code);
@@ -75,12 +70,16 @@ export function createOAuthExchanger(deps: {
       const existing = cache.get(code);
       if (existing) return existing;
       inFlight.add(code);
-      const promise = run(code);
-      cache.set(code, promise);
-      const tracked: Promise<unknown> = promise.finally(() => {
+      const tracked = settle(code, generation).finally(() => {
         if (active === tracked) active = null;
       });
       active = tracked;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const timeout = new Promise<OAuthExchangeResult>((resolve) => {
+        timer = setTimeout(() => resolve({ ok: false, timedOut: true, error: new Error('Sign-in took too long. Try again.') }), timeoutMs);
+      });
+      const promise = Promise.race([tracked, timeout]).finally(() => clearTimeout(timer));
+      cache.set(code, promise);
       return promise;
     },
     isInFlight: (code: string) => inFlight.has(code),
@@ -93,6 +92,7 @@ export function createOAuthExchanger(deps: {
       return fresh;
     },
     clearSuccess: () => {
+      generation++;
       succeededAt = null;
     },
   };

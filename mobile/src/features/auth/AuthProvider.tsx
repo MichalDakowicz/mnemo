@@ -3,6 +3,8 @@ import { createContext, useContext, useEffect, useState } from 'react';
 
 import { supabase } from '@/lib/supabase';
 
+import { clearOAuthError } from './authActions';
+
 type AuthContextValue = {
   session: Session | null;
   user: User | null;
@@ -21,11 +23,13 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
   useEffect(() => {
     supabase.auth.getSession().then(({ data }) => {
+      if (data.session) clearOAuthError();
       setSession(data.session);
       setLoading(false);
     });
 
     const { data: subscription } = supabase.auth.onAuthStateChange((_event, nextSession) => {
+      if (nextSession) clearOAuthError();
       setSession(nextSession);
       setLoading(false);
     });

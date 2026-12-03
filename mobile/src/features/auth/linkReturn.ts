@@ -4,36 +4,44 @@ import * as Linking from 'expo-linking';
 import { decodeLinkReturn, encodeLinkReturn } from '@/lib/appLink';
 import { linkCodeFromUrl } from '@/lib/deepLink';
 
+import { withOAuthStorage } from './oauthAttempt';
+
 const KEY = 'mnemo:link-code';
 
 /**
  * Google sign-in leaves the app (and Android may restart it on return). Before it starts, keep a validated
  * code from the current `mnemo://link?code=` URL (host or path form) for this attempt only; any other sign-in clears it.
  */
-export async function rememberLinkCode() {
+export async function rememberLinkCode(attempt: string) {
+  const code = linkCodeFromUrl(Linking.getLinkingURL());
   try {
-    const code = linkCodeFromUrl(Linking.getLinkingURL());
-    if (code) await AsyncStorage.setItem(KEY, encodeLinkReturn(code, Date.now()));
-    else await AsyncStorage.removeItem(KEY);
+    await withOAuthStorage(() => code
+      ? AsyncStorage.setItem(KEY, encodeLinkReturn(code, Date.now(), attempt))
+      : AsyncStorage.removeItem(KEY));
   } catch {
     // storage unavailable: they land on the library and can reopen the link
   }
 }
 
-export async function forgetLinkCode() {
+export async function forgetLinkCode(attempt?: string) {
   try {
-    await AsyncStorage.removeItem(KEY);
+    await withOAuthStorage(async () => {
+      if (attempt !== undefined && !decodeLinkReturn(await AsyncStorage.getItem(KEY), Date.now(), attempt)) return;
+      await AsyncStorage.removeItem(KEY);
+    });
   } catch {
     // storage unavailable
   }
 }
 
-/** The remembered code if still fresh and valid; always clears it. */
-export async function takeLinkCode(): Promise<string | null> {
+/** Takes the still-valid link code for this OAuth attempt. */
+export async function takeLinkCode(attempt: string): Promise<string | null> {
   try {
-    const code = decodeLinkReturn(await AsyncStorage.getItem(KEY), Date.now());
-    await AsyncStorage.removeItem(KEY);
-    return code;
+    return await withOAuthStorage(async () => {
+      const code = decodeLinkReturn(await AsyncStorage.getItem(KEY), Date.now(), attempt);
+      if (code) await AsyncStorage.removeItem(KEY);
+      return code;
+    });
   } catch {
     return null;
   }

@@ -1,10 +1,7 @@
 import * as Linking from 'expo-linking';
 import { useEffect, useState } from 'react';
 
-import { parseAuthCallbackUrl } from '@/lib/deepLink';
-
-import { exchangeOAuthCode, isGoogleSignInPending, rememberOAuthError } from './authActions';
-import { forgetLinkCode } from './linkReturn';
+import { handleOAuthCallback } from './authActions';
 
 /**
  * Handles OAuth returns before the signed-out gate, including Android process restarts.
@@ -16,22 +13,9 @@ export function useOAuthCallback() {
 
   useEffect(() => {
     let active = true;
-    const handle = async (url: string | null, cold: boolean) => {
-      const callback = parseAuthCallbackUrl(url);
-      if (!callback) return;
-      // Any app can open mnemo://auth-callback: only a sign-in this app started counts, apart
-      // from the URL that cold-started it (Android can restart the app mid sign-in).
-      if (!cold && !isGoogleSignInPending()) return;
-      if (callback.code) {
-        const result = await exchangeOAuthCode(callback.code);
-        if (!result.ok) rememberOAuthError(result.error.message);
-      } else {
-        await forgetLinkCode();
-      }
-    };
-    const sub = Linking.addEventListener('url', ({ url }) => void handle(url, false));
+    const sub = Linking.addEventListener('url', ({ url }) => void handleOAuthCallback(url));
     void Linking.getInitialURL()
-      .then((url) => handle(url ?? Linking.getLinkingURL(), true))
+      .then((url) => handleOAuthCallback(url ?? Linking.getLinkingURL()))
       .catch(() => {
         // A new sign-in remains available if the initial URL cannot be read.
       })

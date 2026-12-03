@@ -69,21 +69,37 @@ describe('createOAuthExchanger', () => {
 });
 
 describe('createOAuthExchanger limits', () => {
-  it('fails a hung exchange after the timeout', async () => {
+  it('stops waiting at the timeout and tracks a late success', async () => {
     vi.useFakeTimers();
     try {
+      const { promise, resolve } = Promise.withResolvers<{ error: null }>();
       const onFailure = vi.fn();
-      const ex = createOAuthExchanger({ exchange: () => new Promise(() => {}), onFailure, timeoutMs: 15_000 });
+      const ex = createOAuthExchanger({ exchange: () => promise, onFailure, timeoutMs: 15_000 });
       const result = ex.exchange('hung');
       await vi.advanceTimersByTimeAsync(15_000);
-      const r = await result;
-      expect(r.ok).toBe(false);
-      expect(onFailure).toHaveBeenCalledTimes(1);
-      expect(ex.isInFlight('hung')).toBe(false);
+      expect(await result).toMatchObject({ ok: false, timedOut: true });
+      expect(onFailure).not.toHaveBeenCalled();
+      expect(ex.isInFlight('hung')).toBe(true);
       expect(ex.consumeSuccess()).toBe(false);
+
+      resolve({ error: null });
+      await ex.waitForInFlight();
+      expect(ex.isInFlight('hung')).toBe(false);
+      expect(ex.consumeSuccess()).toBe(true);
+      expect(onFailure).not.toHaveBeenCalled();
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it('does not restore success from an exchange invalidated while pending', async () => {
+    const { promise, resolve } = Promise.withResolvers<{ error: null }>();
+    const ex = createOAuthExchanger({ exchange: () => promise });
+    const result = ex.exchange('old');
+    ex.clearSuccess();
+    resolve({ error: null });
+    expect(await result).toEqual({ ok: true });
+    expect(ex.consumeSuccess()).toBe(false);
   });
 
   it('forgets a success after a minute', async () => {

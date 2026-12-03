@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
-import { linkCodeFromUrl, oauthCodeFromUrl, parseAuthCallbackUrl } from './deepLink';
+import { linkCodeFromUrl, parseAuthCallbackUrl } from './deepLink';
 
 describe('linkCodeFromUrl', () => {
   it('reads the custom-scheme host form and the path forms', () => {
@@ -21,25 +21,22 @@ describe('linkCodeFromUrl', () => {
   });
 });
 
-describe('oauthCodeFromUrl', () => {
-  it('reads the auth-callback code in hostname and path forms', () => {
-    expect(oauthCodeFromUrl('mnemo://auth-callback?code=abc-123')).toBe('abc-123');
-    expect(oauthCodeFromUrl('mnemo:///auth-callback?code=abc-123==')).toBe('abc-123==');
-    expect(oauthCodeFromUrl('exp://192.168.1.2:8081/--/auth-callback?code=abc-123')).toBe('abc-123');
-    expect(oauthCodeFromUrl('mnemo://auth-callback')).toBeNull();
-    expect(oauthCodeFromUrl('mnemo://link?code=abc')).toBeNull();
-  });
-});
-
 describe('parseAuthCallbackUrl', () => {
+  it('reads the attempt and code in hostname and path forms', () => {
+    expect(parseAuthCallbackUrl('mnemo://auth-callback?attempt=nonce&code=abc-123')).toEqual({ attempt: 'nonce', code: 'abc-123', error: null });
+    expect(parseAuthCallbackUrl('mnemo:///auth-callback?code=abc-123==&attempt=nonce')?.code).toBe('abc-123==');
+    expect(parseAuthCallbackUrl('exp://192.168.1.2:8081/--/auth-callback?code=abc-123')?.attempt).toBeNull();
+    expect(parseAuthCallbackUrl('mnemo://auth-callback#attempt=nonce')?.attempt).toBeNull();
+  });
+
   it('distinguishes callback errors from non-callback URLs', () => {
-    expect(parseAuthCallbackUrl('mnemo://auth-callback?code=abc')).toEqual({ code: 'abc', error: null });
-    expect(parseAuthCallbackUrl('mnemo://auth-callback?error=access_denied&error_description=User+cancelled')).toEqual({
+    expect(parseAuthCallbackUrl('mnemo://auth-callback?attempt=nonce&error=access_denied&error_description=User+cancelled')).toEqual({
+      attempt: 'nonce',
       code: null,
       error: 'User cancelled',
     });
-    expect(parseAuthCallbackUrl('mnemo://auth-callback?error=server_error')).toEqual({ code: null, error: 'server_error' });
-    expect(parseAuthCallbackUrl('mnemo://auth-callback')).toEqual({ code: null, error: null });
+    expect(parseAuthCallbackUrl('mnemo://auth-callback?attempt=nonce#error=server_error')).toEqual({ attempt: 'nonce', code: null, error: 'server_error' });
+    expect(parseAuthCallbackUrl('mnemo://auth-callback')).toEqual({ attempt: null, code: null, error: null });
     expect(parseAuthCallbackUrl('mnemo://link?code=ABCD-2345')).toBeNull();
     expect(parseAuthCallbackUrl(null)).toBeNull();
   });
