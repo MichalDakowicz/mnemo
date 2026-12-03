@@ -1141,6 +1141,20 @@ begin
   perform tests.ok('series: undated alone re-derives the total; a completed rewatch pass moves completed_at');
 end $$;
 
+-- a pass that only dates an undated watch (total unchanged) keeps the finish date
+update public.movies set times_watched = 5, episode_watch_dates = '{"s1e1": ["2026-01-01T10:00:00.000Z"], "s1e2": ["2026-01-02T10:00:00.000Z"]}',
+                         completed_at = '2026-01-02T10:00:00Z' where tmdb_id = 1421;
+do $$
+declare id1421 uuid := (select id from public.movies where tmdb_id = 1421);
+begin
+  perform tests.as_user('00000000-0000-0000-0000-00000000000a');
+  perform public.movie_save(id1421, '{"undated_watches": 3}', '{"episodes": {"s1e1": {"add": ["2026-12-03T10:00:00.000Z"]},
+                                                                           "s1e2": {"add": ["2026-12-03T11:00:00.000Z"]}}}', gen_random_uuid());
+  assert (select times_watched = 5 and completed_at = '2026-01-02T10:00:00Z' from public.movies where id = id1421),
+         (select times_watched || ' ' || completed_at from public.movies where id = id1421);
+  perform tests.ok('series: a pass that absorbs an undated watch keeps completed_at');
+end $$;
+
 -- bounds: op counts, and added stamps between 1900 and tomorrow (removes may name any instant)
 do $$
 declare

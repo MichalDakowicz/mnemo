@@ -110,7 +110,9 @@ export function useMovies() {
         })
       : await supabase.from('movies').update(row).eq('id', movieId);
     if (error) {
-      // The preview was wrong; the server's copy is the truth.
+      // The preview was wrong: put the row back at once (a retry diffs against it, and the
+      // re-read below may fail offline), then take the server's copy when it comes.
+      if (currentMovie) patchMovie(queryClient, user.id, currentMovie);
       void refreshMovie(queryClient, user.id, movieId);
       throw error;
     }

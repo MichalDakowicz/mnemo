@@ -19,7 +19,7 @@ import {
   unlogEpisodeWatch,
   type EpisodeWatchLog,
 } from '@/lib/episodes';
-import { saveAttempt, serialSaver, type SaveAttempt, type SaveOutcome } from '@/lib/serialSave';
+import { answeredError, serialSaver, writeAttempts, type SaveAttempt, type SaveOutcome } from '@/lib/serialSave';
 import { pickStatus, type StatusKey } from '@/lib/titleStatus';
 import type { Movie } from '@/types/movie';
 
@@ -27,8 +27,8 @@ export type SaveState = 'idle' | 'saving' | 'saved' | 'error';
 
 // Edits whose save failed, by title, so leaving the page and coming back (or the write that
 // failed after the page closed) does not lose them: the page reopens with them and retries.
-// The failed attempt goes with them, so the retry reuses its save id (a lost answer is not
-// applied twice). shortcut: lives as long as the tab/app process, not across reloads; persist it if that bites.
+// A save that may have landed goes with them, so the reopened page replays it first under the
+// same id (a lost answer is not applied twice). shortcut: lives as long as the tab/app process, not across reloads; persist it if that bites.
 const unsaved = new Map<string, { form: EditForm; base: EditForm; attempt: SaveAttempt<EditForm> | null }>();
 type RatingKey = 'overall' | 'story' | 'acting' | 'ending' | 'enjoyment';
 
@@ -58,6 +58,7 @@ export function useTitleForm(movie: Movie | null) {
     const draft = unsaved.get(movie.id);
     setForm(draft?.form ?? loaded);
     setBase(draft?.base ?? loaded);
+    setSaveState('idle'); // another row: an older row's save state is not this one's
   } else if (!movie && initFor) {
     setInitFor(null);
     setForm(null);
@@ -92,60 +93,80 @@ export function useTitleForm(movie: Movie | null) {
     };
   });
 
-  /** One write: what changed since the last save, JSON edits merged server-side (movie_save). */
+  /**
+   * One write: what changed since the last save, JSON edits merged server-side (movie_save).
+   * An unanswered save goes out again first, unchanged (writeAttempts), then what came after it.
+   */
   const write = async (): Promise<SaveOutcome> => {
-    const f = formRef.current;
     const m = movieRef.current;
-    if (!f || !m) return 'done';
-    const b = baseRef.current ?? f;
-    // A retry of the same edit reuses its id and its clock, so the body is the same and a save
-    // whose answer was lost is not applied twice.
-    const attempt = saveAttempt(lastAttempt.current, m.id, f, b);
-    lastAttempt.current = attempt;
-    const result = changedPayload(b, f, m, attempt.now);
-    // Radar's Save deletes a film left with no status; a click-to-save page must never do that.
-    if (result.remove) return 'done';
-    const u = result.updates;
-    const fields = undatedChange(b, f);
-    if (Object.keys(u).length === 0 && !fields) {
-      setSaveState('saved');
-      return 'done';
-    }
-    // Only moves that mean something to friends go to the activity feed, as one entry each.
-    const moved = (key: 'watched' | 'inProgress' | 'inWatchlist') => key in u && u[key] !== m[key];
-    const meaningful =
-      moved('watched') ||
-      moved('inProgress') ||
-      moved('inWatchlist') ||
-      ('ratings' in u && (u.ratings?.overall ?? 0) !== (m.ratings.overall ?? 0));
-    setSaveState('saving');
-    // The page may have moved on to another row (this one deleted as a duplicate) meanwhile:
-    // then this write's outcome belongs to `m` alone and must not touch the new row's form.
+    const form0 = formRef.current;
+    if (!form0 || !m) return 'done';
+    // The page may move on to another row (this one deleted as a duplicate) meanwhile: then
+    // what is left of this write belongs to `m` alone and must not touch the new row's form.
     const stillHere = () => movieRef.current?.id === m.id;
-    try {
+    let lastBase = baseRef.current ?? form0;
+    let sending: SaveAttempt<EditForm> | null = null;
+
+    const send = async (attempt: SaveAttempt<EditForm>) => {
+      const { form: f, base: b } = attempt;
+      const result = changedPayload(b, f, m, attempt.now);
+      const fields = undatedChange(b, f);
+      // Radar's Save deletes a film left with no status; a click-to-save page must never do that.
+      if (result.remove || (Object.keys(result.updates).length === 0 && !fields)) {
+        unsaved.delete(m.id); // nothing left to write: a reopen must not bring an old edit back
+        if (!result.remove && stillHere()) setSaveState('saved');
+        return;
+      }
+      const u = result.updates;
+      // Only moves that mean something to friends go to the activity feed, as one entry each.
+      const moved = (key: 'watched' | 'inProgress' | 'inWatchlist') => key in u && u[key] !== m[key];
+      const meaningful =
+        moved('watched') ||
+        moved('inProgress') ||
+        moved('inWatchlist') ||
+        ('ratings' in u && (u.ratings?.overall ?? 0) !== (m.ratings.overall ?? 0));
+      if (stillHere()) setSaveState('saving');
+      sending = attempt;
       await updateRef.current(m.id, u, { silent: !meaningful, save: { id: attempt.id, ops: result.patch, fields } });
-    } catch {
-      unsaved.set(m.id, stillHere() ? { form: formRef.current ?? f, base: baseRef.current ?? b, attempt } : { form: f, base: b, attempt });
-      if (stillHere()) setSaveState('error');
+      sending = null;
+      unsaved.delete(m.id);
+      // The dates this save made up (a new watch, a finish) are now real: fold them into the
+      // form and the base, so the next save neither re-stamps nor re-sends them.
+      const saved: EditForm = {
+        ...f,
+        watchDates: u.watchDates ?? f.watchDates,
+        completedAt: 'completedAt' in u ? (u.completedAt ?? null) : f.completedAt,
+      };
+      lastBase = saved;
+      if (!stillHere()) return;
+      const fold = (cur: EditForm | null) =>
+        cur && cur.watchDates === f.watchDates ? { ...cur, watchDates: saved.watchDates, completedAt: saved.completedAt } : cur;
+      baseRef.current = saved;
+      setBase(saved);
+      formRef.current = fold(formRef.current);
+      setForm(fold);
+      setSaveState('saved');
+    };
+
+    try {
+      await writeAttempts(
+        lastAttempt,
+        m.id,
+        () => (stillHere() && formRef.current ? { form: formRef.current, base: baseRef.current ?? formRef.current } : null),
+        send,
+      );
+    } catch (error) {
+      // Answered by the database: rolled back, nothing to replay. Otherwise it may have landed.
+      const attempt: SaveAttempt<EditForm> | null = sending && !answeredError(error) ? sending : null;
+      if (!attempt && lastAttempt.current === sending) lastAttempt.current = null;
+      if (!stillHere()) {
+        unsaved.set(m.id, { form: form0, base: lastBase, attempt });
+        return 'done'; // the queue moves on to the row the page shows now
+      }
+      unsaved.set(m.id, { form: formRef.current ?? form0, base: baseRef.current ?? lastBase, attempt });
+      setSaveState('error');
       return 'error';
     }
-    if (lastAttempt.current === attempt) lastAttempt.current = null;
-    unsaved.delete(m.id);
-    if (!stillHere()) return 'done';
-    // The dates this save made up (a new watch, a finish) are now real: fold them into the
-    // form and the base, so the next save neither re-stamps nor re-sends them.
-    const saved: EditForm = {
-      ...f,
-      watchDates: u.watchDates ?? f.watchDates,
-      completedAt: 'completedAt' in u ? (u.completedAt ?? null) : f.completedAt,
-    };
-    const fold = (cur: EditForm | null) =>
-      cur && cur.watchDates === f.watchDates ? { ...cur, watchDates: saved.watchDates, completedAt: saved.completedAt } : cur;
-    baseRef.current = saved;
-    setBase(saved);
-    formRef.current = fold(formRef.current);
-    setForm(fold);
-    setSaveState('saved');
     return 'done';
   };
 

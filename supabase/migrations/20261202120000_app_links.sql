@@ -1148,13 +1148,14 @@ begin
     if coalesce(r.number_of_episodes, 0) > 0 and v_new.watched_keys >= r.number_of_episodes then
       r.watched := true; r.in_progress := false; r.in_watchlist := false; r.status := 'Completed';
     end if;
-    -- a pass that ends in this save dates the finish, a rewatch too (as link_push_watch does)
-    if r.watched and v_new.show_count > v_old.show_count then
+    r.times_watched := case when r.watched then greatest(v_new.show_count + v_undated, 1) else 0 end;
+    -- a pass that ends in this save and adds a watch dates the finish, a rewatch too (as
+    -- link_push_watch and editForm do); a pass that only dates an undated watch does not
+    if r.watched and v_new.show_count > v_old.show_count and r.times_watched > m.times_watched then
       r.completed_at := coalesce(v_new.pass_end, r.completed_at);
     elsif r.watched then
       r.completed_at := coalesce(r.completed_at, v_new.pass_end);
     end if;
-    r.times_watched := case when r.watched then greatest(v_new.show_count + v_undated, 1) else 0 end;
   end if;
 
   if v_ops ? 'watch_dates' then

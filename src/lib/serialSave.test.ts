@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
-import { saveAttempt, saveId, serialSaver, type SaveOutcome } from './serialSave';
+import { answeredError, saveId, serialSaver, writeAttempts, type SaveAttempt, type SaveOutcome } from './serialSave';
 
 function deferred() {
   let resolve!: (v: SaveOutcome) => void;
@@ -136,25 +136,69 @@ describe('serialSaver, touch right after a flush', () => {
   });
 });
 
-describe('saveAttempt', () => {
-  const form = { a: 1 };
-  const base = { a: 0 };
-  it('reuses the id and the clock while the same edit is retried', () => {
-    const first = saveAttempt(null, 'm1', form, base, () => 'T1');
-    const retry = saveAttempt(first, 'm1', form, base, () => 'T2');
-    expect(retry).toBe(first);
-    expect(retry.now).toBe('T1');
+describe('writeAttempts', () => {
+  type Edit = { v: number };
+  const T = () => 'T';
+
+  it('replays an unanswered save unchanged before the edits made after it, then sends those under a new id', async () => {
+    const F1 = { v: 1 };
+    const base0 = { v: 0 };
+    const store = { current: { key: 'm1', form: F1, base: base0, id: 'old', now: 'T0' } as SaveAttempt<Edit> | null };
+    let base = base0;
+    const form = { v: 0 }; // the user reverted after the lost save
+    const sent: { id: string; form: Edit; base: Edit; now: string }[] = [];
+    await writeAttempts(store, 'm1', () => ({ form, base }), async (a) => {
+      sent.push({ id: a.id, form: a.form, base: a.base, now: a.now });
+      base = a.form; // the save landed: the base moves to what it wrote
+    }, T);
+    expect(sent).toEqual([
+      { id: 'old', form: F1, base: base0, now: 'T0' },
+      { id: expect.not.stringMatching(/^old$/), form, base: F1, now: 'T' },
+    ]);
+    expect(store.current).toBeNull();
   });
 
-  it('takes a new id and clock once the form, the base or the title changes', () => {
-    const first = saveAttempt(null, 'm1', form, base, () => 'T1');
-    for (const next of [
-      saveAttempt(first, 'm1', { a: 2 }, base, () => 'T2'),
-      saveAttempt(first, 'm1', form, { a: 1 }, () => 'T2'),
-      saveAttempt(first, 'm2', form, base, () => 'T2'),
-    ]) {
-      expect(next.id).not.toBe(first.id);
-      expect(next.now).toBe('T2');
-    }
+  it('keeps a failed attempt to replay, the same id next time, even after more edits', async () => {
+    const store: { current: SaveAttempt<Edit> | null } = { current: null };
+    let form = { v: 1 };
+    const base = { v: 0 };
+    const ids: string[] = [];
+    await expect(
+      writeAttempts(store, 'm1', () => ({ form, base }), async (a) => {
+        ids.push(a.id);
+        throw new Error('offline');
+      }, T),
+    ).rejects.toThrow('offline');
+    expect(store.current?.form).toEqual({ v: 1 });
+    form = { v: 2 };
+    const forms: Edit[] = [];
+    await writeAttempts(store, 'm1', () => ({ form, base }), async (a) => {
+      ids.push(a.id);
+      forms.push(a.form);
+    }, T);
+    expect(ids[1]).toBe(ids[0]);
+    expect(forms).toEqual([{ v: 1 }, { v: 2 }]);
+    expect(ids[2]).not.toBe(ids[0]);
+  });
+
+  it("leaves another title's pending attempt alone and stops when the page left the title", async () => {
+    const other = { key: 'm2', form: { v: 9 }, base: { v: 0 }, id: 'x', now: 'T0' };
+    const store = { current: other as SaveAttempt<Edit> | null };
+    const sent: string[] = [];
+    await writeAttempts(store, 'm1', () => ({ form: { v: 1 }, base: { v: 0 } }), async (a) => void sent.push(a.key), T);
+    expect(sent).toEqual(['m1']);
+    await writeAttempts({ current: null }, 'm1', () => null, async () => void sent.push('never'), T);
+    expect(sent).toEqual(['m1']);
+  });
+});
+
+describe('answeredError', () => {
+  it('is true only for a SQLSTATE the database answered with', () => {
+    expect(answeredError({ code: 'P0001', message: 'invalid_input' })).toBe(true);
+    expect(answeredError({ code: '42501' })).toBe(true);
+    expect(answeredError({ code: '', message: 'TypeError: Failed to fetch' })).toBe(false);
+    expect(answeredError({ code: 'PGRST301' })).toBe(false);
+    expect(answeredError(new Error('not_authenticated'))).toBe(false);
+    expect(answeredError(null)).toBe(false);
   });
 });

@@ -63,14 +63,42 @@ export function saveId(): string {
   });
 }
 
-/** A save's id and clock, with the edit they were made for. */
+/** A save's id and clock, with the edit (form over base, on title `key`) they were made for. */
 export type SaveAttempt<F> = { key: string; form: F; base: F; id: string; now: string };
 
 /**
- * The attempt for writing `form` over `base` on title `key`: the previous one while it is the
- * same edit (a retry), else a new id and clock. Same id and same clock make the same request.
+ * One autosave step for title `key`. A save that went out and was never answered (`store`
+ * holds it) may have landed, so it is sent again first exactly as it was - same edit, same id,
+ * same clock - and the server ignores it if it did. Only once it is confirmed does `edit()`
+ * (read after, so it sees the base that save moved) go out, under a new id. `store` holds an
+ * attempt from just before it is sent until it is confirmed, so a failure leaves it there to
+ * replay; `send` throws on failure. `edit()` returning null (the page left the title) stops.
  */
-export function saveAttempt<F>(prev: SaveAttempt<F> | null, key: string, form: F, base: F, now = () => new Date().toISOString()): SaveAttempt<F> {
-  if (prev && prev.key === key && prev.form === form && prev.base === base) return prev;
-  return { key, form, base, id: saveId(), now: now() };
+export async function writeAttempts<F>(
+  store: { current: SaveAttempt<F> | null },
+  key: string,
+  edit: () => { form: F; base: F } | null,
+  send: (attempt: SaveAttempt<F>) => Promise<void>,
+  now = () => new Date().toISOString(),
+): Promise<void> {
+  for (;;) {
+    const replay = store.current?.key === key ? store.current : null;
+    const next = replay ? null : edit();
+    if (!replay && !next) return;
+    const attempt = replay ?? { key, ...next!, id: saveId(), now: now() };
+    store.current = attempt;
+    await send(attempt);
+    if (store.current === attempt) store.current = null;
+    if (!replay) return;
+  }
+}
+
+/**
+ * True for an error the database itself answered (a Postgres SQLSTATE such as P0001 or 42501):
+ * the RPC's transaction rolled back, so that save did not land and needs no replay. Anything
+ * else (no response, a gateway page, a timeout) may have landed.
+ */
+export function answeredError(error: unknown): boolean {
+  const code = (error as { code?: unknown } | null)?.code;
+  return typeof code === 'string' && /^[0-9A-Z]{5}$/.test(code);
 }
