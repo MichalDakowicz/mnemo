@@ -19,17 +19,20 @@ import {
   unlogEpisodeWatch,
   type EpisodeWatchLog,
 } from '@/lib/episodes';
-import { answeredError, serialSaver, writeAttempts, type SaveAttempt, type SaveOutcome } from '@/lib/serialSave';
+import {
+  saveFailureReason,
+  saveMayHaveLanded,
+  serialSaver,
+  writeAttempts,
+  type SaveAttempt,
+  type SaveOutcome,
+} from '@/lib/serialSave';
 import { pickStatus, type StatusKey } from '@/lib/titleStatus';
+import { takeDraft, unsavedEdits as unsaved } from '@/lib/unsavedEdits';
 import type { Movie } from '@/types/movie';
 
 export type SaveState = 'idle' | 'saving' | 'saved' | 'error';
 
-// Edits whose save failed, by title, so leaving the page and coming back (or the write that
-// failed after the page closed) does not lose them: the page reopens with them and retries.
-// A save that may have landed goes with them, so the reopened page replays it first under the
-// same id (a lost answer is not applied twice). shortcut: lives as long as the tab/app process, not across reloads; persist it if that bites.
-const unsaved = new Map<string, { form: EditForm; base: EditForm; attempt: SaveAttempt<EditForm> | null }>();
 type RatingKey = 'overall' | 'story' | 'acting' | 'ending' | 'enjoyment';
 
 const SAVE_DELAY_MS = 700;
@@ -49,16 +52,18 @@ export function useTitleForm(movie: Movie | null) {
   const [initFor, setInitFor] = useState<string | null>(null);
   const [revision, setRevision] = useState(0);
   const [saveState, setSaveState] = useState<SaveState>('idle');
+  const [saveError, setSaveError] = useState<string | null>(null);
 
   // Initialise once per title: later cache refreshes (realtime, our own writes) must not
   // clobber what is being typed.
   if (movie && initFor !== movie.id) {
     setInitFor(movie.id);
     const loaded = fromMovie(movie);
-    const draft = unsaved.get(movie.id);
+    const draft = takeDraft(movie.id); // unsavedEdits: failed edits, kept for a reopen
     setForm(draft?.form ?? loaded);
     setBase(draft?.base ?? loaded);
     setSaveState('idle'); // another row: an older row's save state is not this one's
+    setSaveError(null);
   } else if (!movie && initFor) {
     setInitFor(null);
     setForm(null);
@@ -114,7 +119,7 @@ export function useTitleForm(movie: Movie | null) {
       // Radar's Save deletes a film left with no status; a click-to-save page must never do that.
       if (result.remove || (Object.keys(result.updates).length === 0 && !fields)) {
         unsaved.delete(m.id); // nothing left to write: a reopen must not bring an old edit back
-        if (!result.remove && stillHere()) setSaveState('saved');
+        if (stillHere()) setSaveState(result.remove ? 'idle' : 'saved');
         return;
       }
       const u = result.updates;
@@ -130,6 +135,7 @@ export function useTitleForm(movie: Movie | null) {
       await updateRef.current(m.id, u, { silent: !meaningful, save: { id: attempt.id, ops: result.patch, fields } });
       sending = null;
       unsaved.delete(m.id);
+      setSaveError(null);
       // The dates this save made up (a new watch, a finish) are now real: fold them into the
       // form and the base, so the next save neither re-stamps nor re-sends them.
       const saved: EditForm = {
@@ -138,7 +144,11 @@ export function useTitleForm(movie: Movie | null) {
         completedAt: 'completedAt' in u ? (u.completedAt ?? null) : f.completedAt,
       };
       lastBase = saved;
-      if (!stillHere()) return;
+      if (!stillHere()) {
+        // a replay that landed after the page moved on: what was edited after it is still owed
+        if (f !== form0) unsaved.set(m.id, { form: form0, base: saved, attempt: null });
+        return;
+      }
       const fold = (cur: EditForm | null) =>
         cur && cur.watchDates === f.watchDates ? { ...cur, watchDates: saved.watchDates, completedAt: saved.completedAt } : cur;
       baseRef.current = saved;
@@ -149,21 +159,23 @@ export function useTitleForm(movie: Movie | null) {
     };
 
     try {
-      await writeAttempts(
+      const outcome = await writeAttempts(
         lastAttempt,
         m.id,
         () => (stillHere() && formRef.current ? { form: formRef.current, base: baseRef.current ?? formRef.current } : null),
         send,
       );
+      if (outcome === 'stale' && stillHere()) discardChanges(); // too old to replay safely: drop it
     } catch (error) {
-      // Answered by the database: rolled back, nothing to replay. Otherwise it may have landed.
-      const attempt: SaveAttempt<EditForm> | null = sending && !answeredError(error) ? sending : null;
+      // Only a save that may have landed is replayed; one that never committed is not.
+      const attempt: SaveAttempt<EditForm> | null = sending && saveMayHaveLanded(error) ? sending : null;
       if (!attempt && lastAttempt.current === sending) lastAttempt.current = null;
       if (!stillHere()) {
         unsaved.set(m.id, { form: form0, base: lastBase, attempt });
         return 'done'; // the queue moves on to the row the page shows now
       }
       unsaved.set(m.id, { form: formRef.current ?? form0, base: baseRef.current ?? lastBase, attempt });
+      setSaveError(saveFailureReason(error));
       setSaveState('error');
       return 'error';
     }
@@ -178,6 +190,22 @@ export function useTitleForm(movie: Movie | null) {
   });
 
   const flush = useCallback(() => saver.flush(), [saver]);
+
+  /** Drops what could not be saved (and any save still owed) and shows the row as it is now. */
+  function discardChanges() {
+    const m = movieRef.current;
+    if (!m) return;
+    unsaved.delete(m.id);
+    if (lastAttempt.current?.key === m.id) lastAttempt.current = null;
+    saver.settle();
+    const loaded = fromMovie(m);
+    formRef.current = loaded;
+    baseRef.current = loaded;
+    setForm(loaded);
+    setBase(loaded);
+    setSaveState('idle');
+    setSaveError(null);
+  }
 
   // Reopened with edits whose save had failed: queue them again.
   useEffect(() => {
@@ -294,6 +322,7 @@ export function useTitleForm(movie: Movie | null) {
   return {
     form,
     saveState,
+    saveError,
     update,
     commit,
     setStatus,
@@ -309,6 +338,7 @@ export function useTitleForm(movie: Movie | null) {
     rewatchSeason,
     remove,
     retrySave: () => void flush(),
+    discardChanges,
   };
 }
 

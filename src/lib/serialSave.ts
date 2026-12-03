@@ -80,25 +80,57 @@ export async function writeAttempts<F>(
   edit: () => { form: F; base: F } | null,
   send: (attempt: SaveAttempt<F>) => Promise<void>,
   now = () => new Date().toISOString(),
-): Promise<void> {
+): Promise<'done' | 'stale'> {
   for (;;) {
     const replay = store.current?.key === key ? store.current : null;
+    // too old to replay: the server forgets save ids after a day, so it could apply twice
+    if (replay && isStaleAttempt(replay, Date.parse(now()))) {
+      store.current = null;
+      return 'stale';
+    }
     const next = replay ? null : edit();
-    if (!replay && !next) return;
+    if (!replay && !next) return 'done';
     const attempt = replay ?? { key, ...next!, id: saveId(), now: now() };
     store.current = attempt;
     await send(attempt);
     if (store.current === attempt) store.current = null;
-    if (!replay) return;
+    if (!replay) return 'done';
   }
 }
 
+/** movie_save keeps save ids for a day; a pending save older than this is never replayed. */
+export const ATTEMPT_MAX_AGE_MS = 20 * 60 * 60 * 1000;
+
+export function isStaleAttempt(attempt: { now: string }, nowMs = Date.now()): boolean {
+  return !(nowMs - Date.parse(attempt.now) < ATTEMPT_MAX_AGE_MS);
+}
+
+type SaveError = { code?: unknown; status?: unknown; message?: unknown };
+const SQLSTATE = /^[0-9A-Z]{5}$/;
+
 /**
- * True for an error the database itself answered (a Postgres SQLSTATE such as P0001 or 42501):
- * the RPC's transaction rolled back, so that save did not land and needs no replay. Anything
- * else (no response, a gateway page, a timeout) may have landed.
+ * Whether a failed save may still have landed, so it must be replayed (same id) before
+ * anything newer. Only when nothing came back that proves otherwise: no response (status 0),
+ * a timeout (408) or a 5xx that is not the database's own answer. A SQLSTATE (the RPC's
+ * transaction rolled back), a PostgREST PGRST error, any other 4xx (a proxy refusing the
+ * request: it never reached the database) and a local not_authenticated did not commit.
  */
-export function answeredError(error: unknown): boolean {
-  const code = (error as { code?: unknown } | null)?.code;
-  return typeof code === 'string' && /^[0-9A-Z]{5}$/.test(code);
+export function saveMayHaveLanded(error: unknown): boolean {
+  const e = (error ?? {}) as SaveError;
+  if (e.message === 'not_authenticated') return false;
+  if (typeof e.code === 'string' && (SQLSTATE.test(e.code) || e.code.startsWith('PGRST'))) return false;
+  const status = typeof e.status === 'number' ? e.status : 0;
+  return status === 0 || status === 408 || status >= 500;
+}
+
+/** A few words on why a save failed, for the page's error line. */
+export function saveFailureReason(error: unknown): string {
+  const e = (error ?? {}) as SaveError;
+  if (e.message === 'not_authenticated') return 'You are signed out';
+  if (e.message === 'not_found') return 'This title is no longer in your library';
+  if (e.message === 'invalid_input') return 'The server refused this change';
+  const status = typeof e.status === 'number' ? e.status : 0;
+  if (status === 0) return 'No connection';
+  if (status === 408 || status >= 500) return 'The server did not answer';
+  return 'The server refused this change';
 }

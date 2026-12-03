@@ -1,6 +1,15 @@
 import { describe, expect, it } from 'vitest';
 
-import { answeredError, saveId, serialSaver, writeAttempts, type SaveAttempt, type SaveOutcome } from './serialSave';
+import {
+  isStaleAttempt,
+  saveFailureReason,
+  saveId,
+  saveMayHaveLanded,
+  serialSaver,
+  writeAttempts,
+  type SaveAttempt,
+  type SaveOutcome,
+} from './serialSave';
 
 function deferred() {
   let resolve!: (v: SaveOutcome) => void;
@@ -138,12 +147,13 @@ describe('serialSaver, touch right after a flush', () => {
 
 describe('writeAttempts', () => {
   type Edit = { v: number };
-  const T = () => 'T';
+  const T = () => '2026-12-03T12:00:00.000Z';
+  const T0 = '2026-12-03T11:00:00.000Z';
 
   it('replays an unanswered save unchanged before the edits made after it, then sends those under a new id', async () => {
     const F1 = { v: 1 };
     const base0 = { v: 0 };
-    const store = { current: { key: 'm1', form: F1, base: base0, id: 'old', now: 'T0' } as SaveAttempt<Edit> | null };
+    const store = { current: { key: 'm1', form: F1, base: base0, id: 'old', now: T0 } as SaveAttempt<Edit> | null };
     let base = base0;
     const form = { v: 0 }; // the user reverted after the lost save
     const sent: { id: string; form: Edit; base: Edit; now: string }[] = [];
@@ -152,8 +162,8 @@ describe('writeAttempts', () => {
       base = a.form; // the save landed: the base moves to what it wrote
     }, T);
     expect(sent).toEqual([
-      { id: 'old', form: F1, base: base0, now: 'T0' },
-      { id: expect.not.stringMatching(/^old$/), form, base: F1, now: 'T' },
+      { id: 'old', form: F1, base: base0, now: T0 },
+      { id: expect.not.stringMatching(/^old$/), form, base: F1, now: T() },
     ]);
     expect(store.current).toBeNull();
   });
@@ -182,7 +192,7 @@ describe('writeAttempts', () => {
   });
 
   it("leaves another title's pending attempt alone and stops when the page left the title", async () => {
-    const other = { key: 'm2', form: { v: 9 }, base: { v: 0 }, id: 'x', now: 'T0' };
+    const other = { key: 'm2', form: { v: 9 }, base: { v: 0 }, id: 'x', now: T0 };
     const store = { current: other as SaveAttempt<Edit> | null };
     const sent: string[] = [];
     await writeAttempts(store, 'm1', () => ({ form: { v: 1 }, base: { v: 0 } }), async (a) => void sent.push(a.key), T);
@@ -190,15 +200,51 @@ describe('writeAttempts', () => {
     await writeAttempts({ current: null }, 'm1', () => null, async () => void sent.push('never'), T);
     expect(sent).toEqual(['m1']);
   });
+
+  it('drops a pending save too old to replay, and sends nothing', async () => {
+    const store = { current: { key: 'm1', form: { v: 1 }, base: { v: 0 }, id: 'old', now: '2026-12-02T12:00:00.000Z' } as SaveAttempt<Edit> | null };
+    const sent: string[] = [];
+    expect(await writeAttempts(store, 'm1', () => ({ form: { v: 2 }, base: { v: 0 } }), async (a) => void sent.push(a.id), T)).toBe('stale');
+    expect(sent).toEqual([]);
+    expect(store.current).toBeNull();
+  });
 });
 
-describe('answeredError', () => {
-  it('is true only for a SQLSTATE the database answered with', () => {
-    expect(answeredError({ code: 'P0001', message: 'invalid_input' })).toBe(true);
-    expect(answeredError({ code: '42501' })).toBe(true);
-    expect(answeredError({ code: '', message: 'TypeError: Failed to fetch' })).toBe(false);
-    expect(answeredError({ code: 'PGRST301' })).toBe(false);
-    expect(answeredError(new Error('not_authenticated'))).toBe(false);
-    expect(answeredError(null)).toBe(false);
+describe('saveMayHaveLanded', () => {
+  it('replays only what got no proof of failure: no response, 408, a non-database 5xx', () => {
+    expect(saveMayHaveLanded({ code: '', message: 'TypeError: Failed to fetch', status: 0 })).toBe(true);
+    expect(saveMayHaveLanded({ status: 408 })).toBe(true);
+    expect(saveMayHaveLanded({ code: '', message: '<html>502</html>', status: 502 })).toBe(true);
+    expect(saveMayHaveLanded(new TypeError('fetch failed'))).toBe(true);
+  });
+
+  it('does not replay what never committed', () => {
+    expect(saveMayHaveLanded({ code: 'P0001', message: 'invalid_input', status: 400 })).toBe(false);
+    expect(saveMayHaveLanded({ code: '57014', status: 500 })).toBe(false);
+    expect(saveMayHaveLanded({ code: 'PGRST301', status: 401 })).toBe(false);
+    expect(saveMayHaveLanded({ code: 'PGRST000', status: 503 })).toBe(false);
+    expect(saveMayHaveLanded({ code: '', message: '<html>413</html>', status: 413 })).toBe(false);
+    expect(saveMayHaveLanded({ code: '', status: 403 })).toBe(false);
+    expect(saveMayHaveLanded(new Error('not_authenticated'))).toBe(false);
+  });
+});
+
+describe('saveFailureReason', () => {
+  it('names the reason briefly', () => {
+    expect(saveFailureReason({ message: 'invalid_input', code: 'P0001', status: 400 })).toBe('The server refused this change');
+    expect(saveFailureReason({ message: 'not_found', code: 'P0001', status: 400 })).toBe('This title is no longer in your library');
+    expect(saveFailureReason(new Error('not_authenticated'))).toBe('You are signed out');
+    expect(saveFailureReason({ message: 'TypeError: Failed to fetch', status: 0 })).toBe('No connection');
+    expect(saveFailureReason({ status: 502 })).toBe('The server did not answer');
+    expect(saveFailureReason({ status: 413 })).toBe('The server refused this change');
+  });
+});
+
+describe('isStaleAttempt', () => {
+  it('is stale past 20 hours, or with no readable clock', () => {
+    const now = Date.parse('2026-12-03T12:00:00.000Z');
+    expect(isStaleAttempt({ now: '2026-12-02T17:00:00.000Z' }, now)).toBe(false);
+    expect(isStaleAttempt({ now: '2026-12-02T15:59:00.000Z' }, now)).toBe(true);
+    expect(isStaleAttempt({ now: 'junk' }, now)).toBe(true);
   });
 });

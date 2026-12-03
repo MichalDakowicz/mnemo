@@ -93,7 +93,9 @@ export function useMovies() {
       return;
     }
 
-    const currentMovie = query.data?.find((m) => m.id === movieId);
+    // From the cache as it is now, not this render's copy: back-to-back saves each roll back to
+    // the row the one before them left.
+    const currentMovie = queryClient.getQueryData<Movie[]>(queryKey)?.find((m) => m.id === movieId);
     const row: Record<string, unknown> = stripUndefined(toMovieRow(updates));
     if (options.save) for (const column of PATCHED_COLUMNS) delete row[column];
 
@@ -101,7 +103,7 @@ export function useMovies() {
     // only after the update, the activity insert and a re-read had each come back.
     if (currentMovie) patchMovie(queryClient, user.id, applyMovieUpdate(currentMovie, updates));
 
-    const { error } = options.save
+    const { error, status } = options.save
       ? await supabase.rpc('movie_save', {
           p_movie_id: movieId,
           p_fields: { ...row, ...options.save.fields },
@@ -114,7 +116,8 @@ export function useMovies() {
       // re-read below may fail offline), then take the server's copy when it comes.
       if (currentMovie) patchMovie(queryClient, user.id, currentMovie);
       void refreshMovie(queryClient, user.id, movieId);
-      throw error;
+      // the HTTP status tells a request that never reached the database from one that got lost
+      throw Object.assign(error, { status });
     }
 
     if (currentMovie && !options.silent) {

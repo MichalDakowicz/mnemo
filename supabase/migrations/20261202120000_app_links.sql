@@ -1150,11 +1150,10 @@ begin
     end if;
     r.times_watched := case when r.watched then greatest(v_new.show_count + v_undated, 1) else 0 end;
     -- a pass that ends in this save and adds a watch dates the finish, a rewatch too (as
-    -- link_push_watch and editForm do); a pass that only dates an undated watch does not
-    if r.watched and v_new.show_count > v_old.show_count and r.times_watched > m.times_watched then
+    -- link_push_watch and editForm do); a pass that only dates an undated watch leaves it as
+    -- it was, null included. A row stored unwatched counts as gaining its watch here.
+    if r.watched and r.times_watched > m.times_watched and (v_new.show_count > v_old.show_count or not m.watched) then
       r.completed_at := coalesce(v_new.pass_end, r.completed_at);
-    elsif r.watched then
-      r.completed_at := coalesce(r.completed_at, v_new.pass_end);
     end if;
   end if;
 

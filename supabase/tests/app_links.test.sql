@@ -1155,6 +1155,19 @@ begin
   perform tests.ok('series: a pass that absorbs an undated watch keeps completed_at');
 end $$;
 
+-- ... a null one included: no finish date is made up for a watch that had none
+update public.movies set completed_at = null where tmdb_id = 1421;
+do $$
+declare id1421 uuid := (select id from public.movies where tmdb_id = 1421);
+begin
+  perform tests.as_user('00000000-0000-0000-0000-00000000000a');
+  perform public.movie_save(id1421, '{"undated_watches": 2}', '{"episodes": {"s1e1": {"add": ["2026-12-03T12:00:00.000Z"]},
+                                                                           "s1e2": {"add": ["2026-12-03T13:00:00.000Z"]}}}', gen_random_uuid());
+  assert (select times_watched = 5 and completed_at is null from public.movies where id = id1421),
+         (select times_watched || ' ' || coalesce(completed_at::text, 'null') from public.movies where id = id1421);
+  perform tests.ok('series: an absorbing pass does not backfill a null completed_at');
+end $$;
+
 -- bounds: op counts, and added stamps between 1900 and tomorrow (removes may name any instant)
 do $$
 declare
