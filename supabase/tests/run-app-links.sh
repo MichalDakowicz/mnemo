@@ -19,7 +19,7 @@ psql -U supabase_admin -d postgres -c "
   create extension if not exists pg_cron; create extension if not exists dblink with schema extensions;
   grant usage on schema cron to postgres; grant all on all tables in schema cron to postgres;"
 for i in 1 2; do  # twice: idempotency; every migration, in order
-  for f in 20261202120000_app_links 20261203120000_movie_saves_retention; do
+  for f in 20261202120000_app_links 20261203120000_movie_saves_retention 20261204120000_app_link_minutes; do
     out=$(psql -U postgres -1 -f /t/migrations/$f.sql 2>&1) || { echo "$out"; exit 1; }
     echo "$out" | grep -v -e NOTICE -e 'already a transaction' -e 'no transaction in progress' || true
   done
