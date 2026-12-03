@@ -20,7 +20,7 @@ done
 [ -n "$ready" ] || fail "database never became ready"
 P() { docker exec mnemo-linktest psql -h localhost -v ON_ERROR_STOP=1 -q "$@"; }
 P -U postgres -1 -f /t/tests/fixtures/radar_min.sql
-for f in 20261202120000_app_links 20261203120000_movie_saves_retention; do
+for f in 20261202120000_app_links 20261203120000_movie_saves_retention 20261204120000_app_link_minutes; do
   P -U postgres -1 -f /t/migrations/$f.sql >/dev/null 2>&1 || fail "migration $f did not apply"
 done
 P -U supabase_admin -d postgres -c "alter role authenticator password 'test';"

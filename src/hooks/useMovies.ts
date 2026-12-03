@@ -1,7 +1,10 @@
 import { useQuery, useQueryClient } from '@tanstack/react-query';
+import { useMemo } from 'react';
 
 import { useAuth } from '@/features/auth/AuthProvider';
 import { dropMovie, moviesQueryKey, patchMovie, refreshMovie, reloadMovie } from '@/hooks/moviesCache';
+import { useMatroRuntimes } from '@/hooks/useMatroRuntimes';
+import { withMatroRuntimes } from '@/lib/matroRuntime';
 import { PATCHED_COLUMNS, type MoviePatch } from '@/lib/moviePatch';
 import { saveError } from '@/lib/serialSave';
 import { applyMovieUpdate } from '@/lib/movieUpdate';
@@ -55,6 +58,9 @@ export function useMovies() {
     enabled: !!user,
     staleTime: LIBRARY_STALE_MS,
   });
+  const runtimes = useMatroRuntimes();
+  // only what is shown: the cache, and so every save, keeps the stored runtime
+  const movies = useMemo(() => (query.data ? withMatroRuntimes(query.data, runtimes) : undefined), [query.data, runtimes]);
 
   const addMovie = async (movieData: Partial<Movie> & { title: string; type: MediaType }) => {
     if (!user) return;
@@ -188,7 +194,7 @@ export function useMovies() {
   };
 
   return {
-    movies: query.data ?? [],
+    movies: movies ?? [],
     loading: query.isLoading,
     error: query.error,
     addMovie,

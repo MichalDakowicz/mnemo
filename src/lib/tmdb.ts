@@ -360,6 +360,9 @@ export async function fetchMediaMetadata(
       runtime = Math.round(
         data.episode_run_time.reduce((a: number, b: number) => a + b, 0) / data.episode_run_time.length,
       );
+    } else {
+      // TMDB leaves episode_run_time empty for most shows now; the latest episode still has one
+      runtime = data.last_episode_to_air?.runtime || data.next_episode_to_air?.runtime || 0;
     }
 
     return {

@@ -779,6 +779,29 @@ begin
            where a.user_id = '00000000-0000-0000-0000-00000000000a') = array[11];
   perform tests.ok('set_library replaces the set, dedupes, validates number ids');
 end $$;
+do $$
+begin
+  set local role anon;
+  assert public.link_set_library(tests.get('tokenA'), '[{"tmdb_id": 11, "type": "movie", "minutes": 120}, {"tmdb_id": 1399, "type": "tv", "minutes": 44}, {"tmdb_id": 1399, "type": "tv", "minutes": 58}, {"tmdb_id": 12, "type": "tv", "minutes": null}, {"tmdb_id": 13, "type": "tv"}]')
+       = '{"count": 4}';
+  begin perform public.link_set_library(tests.get('tokenA'), '[{"tmdb_id": 11, "type": "movie", "minutes": 0}]'); raise exception 'no error';
+  exception when others then assert sqlerrm = 'invalid_input', sqlerrm; end;
+  begin perform public.link_set_library(tests.get('tokenA'), '[{"tmdb_id": 11, "type": "movie", "minutes": 1441}]'); raise exception 'no error';
+  exception when others then assert sqlerrm = 'invalid_input', sqlerrm; end;
+  begin perform public.link_set_library(tests.get('tokenA'), '[{"tmdb_id": 11, "type": "movie", "minutes": 45.5}]'); raise exception 'no error';
+  exception when others then assert sqlerrm = 'invalid_input', sqlerrm; end;
+  begin perform public.link_set_library(tests.get('tokenA'), '[{"tmdb_id": 11, "type": "movie", "minutes": "45"}]'); raise exception 'no error';
+  exception when others then assert sqlerrm = 'invalid_input', sqlerrm; end;
+end $$;
+do $$
+begin
+  assert (select jsonb_object_agg(l.type || ':' || l.tmdb_id, l.minutes) from public.app_link_library l join public.app_links a on a.id = l.link_id
+           where a.user_id = '00000000-0000-0000-0000-00000000000a')
+       = '{"movie:11": 120, "tv:1399": 58, "tv:12": null, "tv:13": null}', 'minutes stored';
+  perform tests.ok('set_library keeps minutes, longest per title, validates 1-1440 integers');
+  set local role anon;
+  assert public.link_set_library(tests.get('tokenA'), '[{"tmdb_id": 11, "type": "movie"}]') = '{"count": 1}';
+end $$;
 
 -- ------------------------------------------------------------ pull cursor (finding 3)
 
