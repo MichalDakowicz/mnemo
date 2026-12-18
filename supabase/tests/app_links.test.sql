@@ -451,6 +451,30 @@ begin
   perform tests.ok('duplicate skipped, unknown retried, episode rewatch appended');
 end $$;
 
+-- a watch that names its title adds it (off the watchlist) and lands; one without a title stays unknown
+do $$
+declare r jsonb; m public.movies;
+begin
+  set local role anon;
+  r := public.link_push_watch(tests.get('tokenA'), '[
+    {"event_id": "n1", "tmdb_id": 4242, "type": "movie", "title": "Added By Matro", "year": 2001, "watched_at": "2026-12-03T20:00:00Z"},
+    {"event_id": "n2", "tmdb_id": 4243, "type": "movie", "watched_at": "2026-12-03T21:00:00Z"},
+    {"event_id": "n3", "tmdb_id": 4244, "type": "tv", "title": "New Show", "season": 1, "episode": 1, "watched_at": "2026-12-03T22:00:00Z"}]');
+  assert r = '{"applied": ["n1", "n3"], "duplicate": [], "unknown": ["n2"]}', r::text;
+  reset role;
+  select * into m from public.movies where user_id = '00000000-0000-0000-0000-00000000000a' and tmdb_id = 4242;
+  assert m.title = 'Added By Matro' and m.release_date = '2001-01-01' and not m.in_watchlist
+     and m.watched and m.times_watched = 1 and m.status = 'Completed', row_to_json(m)::text;
+  select * into m from public.movies where user_id = '00000000-0000-0000-0000-00000000000a' and tmdb_id = 4244;
+  assert m.title = 'New Show' and m.in_progress and not m.in_watchlist and m.status = 'Watching', row_to_json(m)::text;
+  assert not exists (select 1 from public.movies where tmdb_id = 4243);
+  assert (select count(*) from public.activity where type = 'added' and movie_title in ('Added By Matro', 'New Show')) = 2;
+  delete from public.activity where movie_title in ('Added By Matro', 'New Show');
+  delete from public.movies where tmdb_id in (4242, 4244);
+  delete from public.app_link_events where event_id in ('n1', 'n3');
+  perform tests.ok('push_watch with a title adds the missing title and logs the watch; without one it stays unknown');
+end $$;
+
 do $$
 declare bad text;
 begin
